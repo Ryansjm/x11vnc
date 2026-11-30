@@ -34,6 +34,7 @@ so, delete this exception statement from your version.
 
 #include <stdlib.h>
 #include "x11vnc.h"
+#include "novnc_ext.h"
 #include "cleanup.h"
 #include "win_utils.h"
 #include "unixpw.h"
@@ -586,6 +587,7 @@ int rfbPE(long usec) {
 			res = 1;
 		}
 	}
+	novnc_audio_pump();
 
  	if (unixpw && unixpw_in_progress && !uip0) {
 		if (!unixpw_in_rfbPE) {

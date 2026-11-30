@@ -28,6 +28,8 @@ endif
 
 bin_PROGRAMS = x11vnc
 x11vnc_SOURCES = \
+	novnc_ext.c \
+	novnc_ext.h \
 	8to24.c \
 	8to24.h \
 	allowed_input_t.h \

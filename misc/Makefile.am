@@ -26,6 +26,7 @@ EXTRA_DIST += \
 	Xdummy.in
 
 bin_SCRIPTS = Xdummy
+dist_bin_SCRIPTS = novnc-file-server
 CLEANFILES = $(bin_SCRIPTS)
 
 do_dummy_c_subst = $(SED) \

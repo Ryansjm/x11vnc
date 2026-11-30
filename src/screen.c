@@ -33,6 +33,7 @@ so, delete this exception statement from your version.
 /* -- screen.c -- */
 
 #include "x11vnc.h"
+#include "novnc_ext.h"
 #include "xevents.h"
 #include "xwrappers.h"
 #include "xinerama.h"
@@ -3795,6 +3796,7 @@ void initialize_screen(int *argc, char **argv, XImage *fb) {
 	screen->kbdAddEvent = keyboard;
 	screen->ptrAddEvent = pointer_event;
 	screen->setXCutText = xcut_receive;
+	novnc_init(screen);
 	screen->setTranslateFunction = set_xlate_wrapper;
 
 	screen->kbdReleaseAllKeys = kbd_release_all_keys; 

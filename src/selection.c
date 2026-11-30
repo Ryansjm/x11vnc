@@ -100,6 +100,8 @@ void selection_request(XEvent *ev, char *type) {
 	unsigned int length;
 	unsigned char *data;
 	static Atom xa_targets = None;
+	static Atom xa_utf8 = None;
+	unsigned char *utf8 = NULL;
 	static int sync_it = -1;
 # ifndef XA_LENGTH
 	unsigned long XA_LENGTH;
@@ -154,6 +156,10 @@ void selection_request(XEvent *ev, char *type) {
 		xa_targets = XInternAtom(dpy, "TARGETS", False);
 	}
 
+	if (xa_utf8 == None) {
+		xa_utf8 = XInternAtom(dpy, "UTF8_STRING", False);
+	}
+
 	/* the window may have gone away, so trap errors */
 	trapped_xerror = 0;
 	old_handler = XSetErrorHandler(trap_xerror);
@@ -175,15 +181,16 @@ void selection_request(XEvent *ev, char *type) {
 	} else if (xa_targets != None && ev->xselectionrequest.target == xa_targets) {
 		/* targets request */
 		int ret;
-		Atom targets[2];
+		Atom targets[3];
 		targets[0] = (Atom) xa_targets;
 		targets[1] = (Atom) XA_STRING;
+		targets[2] = (Atom) xa_utf8;
 
 		ret = XChangeProperty(ev->xselectionrequest.display,
 		    ev->xselectionrequest.requestor,
 		    ev->xselectionrequest.property,
 		    ev->xselectionrequest.target, 32, PropModeReplace,
-		    (unsigned char *) targets, 2);
+		    (unsigned char *) targets, 3);
 		if (debug_sel) {
 			rfbLog("TARGETS: XChangeProperty() -> %d -- sz1: %d  sz2: %d\n",
 			    ret, sizeof(targets[0]), sizeof(targets)/sizeof(targets[0]));
@@ -194,6 +201,25 @@ void selection_request(XEvent *ev, char *type) {
 		int ret;
 
 		data = (unsigned char *)str;
+
+		/* our copy is Latin-1 (the VNC cut text encoding) */
+		if (str && ev->xselectionrequest.target == xa_utf8) {
+			utf8 = (unsigned char *) malloc(2 * (size_t) length + 1);
+			if (utf8 != NULL) {
+				unsigned int i, n = 0;
+				for (i = 0; i < length; i++) {
+					unsigned char c = (unsigned char) str[i];
+					if (c < 0x80) {
+						utf8[n++] = c;
+					} else {
+						utf8[n++] = 0xc0 | (c >> 6);
+						utf8[n++] = 0x80 | (c & 0x3f);
+					}
+				}
+				data = utf8;
+				length = n;
+			}
+		}
 
 		ret = XChangeProperty(ev->xselectionrequest.display,
 		    ev->xselectionrequest.requestor,
@@ -252,6 +278,7 @@ void selection_request(XEvent *ev, char *type) {
 
 	XSetErrorHandler(old_handler);
 	trapped_xerror = 0;
+	free(utf8);
 
 #endif	/* NO_X11 */
 }

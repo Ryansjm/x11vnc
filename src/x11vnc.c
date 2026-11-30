@@ -133,6 +133,7 @@
 /* -- x11vnc.c -- */
 
 #include "x11vnc.h"
+#include "novnc_ext.h"
 #include "xwrappers.h"
 #include "xdamage.h"
 #include "xrecord.h"
@@ -3315,6 +3316,30 @@ int main(int argc, char* argv[]) {
 		if (!strcmp(arg, "-nobell")) {
 			watch_bell = 0;
 			sound_bell = 0;
+			continue;
+		}
+		if (!strcmp(arg, "-novnc_audio")) {
+			novnc_audio = 1;
+			continue;
+		}
+		if (!strcmp(arg, "-novnc_audio_source")) {
+			CHECK_ARGC
+			novnc_audio_source = strdup(argv[++i]);
+			continue;
+		}
+		if (!strcmp(arg, "-novnc_files")) {
+			CHECK_ARGC
+			novnc_files_dir = strdup(argv[++i]);
+			continue;
+		}
+		if (!strcmp(arg, "-novnc_files_origin")) {
+			CHECK_ARGC
+			novnc_files_origin = strdup(argv[++i]);
+			continue;
+		}
+		if (!strcmp(arg, "-novnc_files_helper")) {
+			CHECK_ARGC
+			novnc_files_helper = strdup(argv[++i]);
 			continue;
 		}
 		if (!strcmp(arg, "-nosel")) {

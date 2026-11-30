@@ -1,0 +1,20 @@
+/*
+ * Extensions used by noVNC: QEMU audio, Fence, UTF-8 clipboard input
+ * and launching the noVNC file transfer helper.
+ *
+ * This file is part of x11vnc and is distributed under the same license
+ * (GPL version 2 or later, see COPYING).
+ */
+#ifndef _X11VNC_NOVNC_EXT_H
+#define _X11VNC_NOVNC_EXT_H
+
+extern int novnc_audio;
+extern char *novnc_audio_source;
+extern char *novnc_files_dir;
+extern char *novnc_files_origin;
+extern char *novnc_files_helper;
+
+extern void novnc_init(rfbScreenInfoPtr s);
+extern void novnc_audio_pump(void);
+
+#endif /* _X11VNC_NOVNC_EXT_H */
