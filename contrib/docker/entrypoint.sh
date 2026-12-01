@@ -32,10 +32,18 @@ desktop)
     pulseaudio --daemonize=yes --exit-idle-time=-1
     pactl load-module module-null-sink sink_name=vnc >/dev/null
     pactl set-default-sink vnc
+    # the browser's microphone. Made here so applications see it from the
+    # start; x11vnc uses devices of these names if they exist
+    pactl load-module module-null-sink sink_name=novnc_mic_sink >/dev/null
+    pactl load-module module-remap-source master=novnc_mic_sink.monitor \
+        source_name=novnc_mic \
+        source_properties=device.description=noVNC-microphone >/dev/null
+    pactl set-default-source novnc_mic
+    pactl set-default-sink vnc
     x11vnc -storepasswd "$VNC_PASSWORD" "$HOME/.vncpass" >/dev/null 2>&1
     unset VNC_PASSWORD
     exec x11vnc -display :0 -rfbport 5900 -rfbauth "$HOME/.vncpass" \
-        -forever -shared -noipv6 -novnc_audio
+        -forever -shared -noipv6 -novnc_audio -novnc_mic
     ;;
 files)
     require NOVNC_FILE_TOKEN

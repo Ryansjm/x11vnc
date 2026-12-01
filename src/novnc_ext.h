@@ -15,8 +15,10 @@ extern char *novnc_files_origin;
 extern char *novnc_files_helper;
 extern char *novnc_files_listen;
 extern int novnc_clipboard;
+extern int novnc_mic;
 
 extern void novnc_init(rfbScreenInfoPtr s);
 extern void novnc_audio_pump(void);
+extern void novnc_cleanup(void);
 
 #endif /* _X11VNC_NOVNC_EXT_H */

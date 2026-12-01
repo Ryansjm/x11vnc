@@ -20,6 +20,21 @@
 
 #define ENC_QEMU_AUDIO (-259)
 #define ENC_FENCE      (-312)
+/* private to this x11vnc and its noVNC companion ("nVM1") */
+#define ENC_NOVNC_MIC  0x6e564d31
+
+/*
+ * Microphone messages use type 255 with this submessage, followed by a
+ * 16 bit operation.  Client: start, stop, or data (32 bit length and
+ * 16 kHz mono signed 16 bit little endian samples).  Server: stopped.
+ */
+#define MIC_SUBTYPE    77
+#define MIC_START      0
+#define MIC_STOP       1
+#define MIC_DATA       2
+#define MIC_MAX_CHUNK  8192
+#define MIC_SINK       "novnc_mic_sink"
+#define MIC_SOURCE     "novnc_mic"
 
 #define MSG_FENCE 248
 #define MSG_QEMU  255
@@ -42,6 +57,11 @@ char *novnc_files_origin = NULL;
 char *novnc_files_helper = NULL;
 char *novnc_files_listen = NULL;
 int novnc_clipboard = 0;
+int novnc_mic = 0;
+
+/* PulseAudio modules that we loaded, or -1 */
+static long mic_sink_module = -1;
+static long mic_source_module = -1;
 
 typedef struct novnc_client {
 	rfbClientPtr cl;
@@ -53,6 +73,9 @@ typedef struct novnc_client {
 	int fd;			/* its output, -1 if none */
 	int restarts;
 	double restart_at;	/* 0 if no restart is pending */
+	int mic_announced;
+	pid_t mic_pid;		/* playback process, 0 if none */
+	int mic_fd;		/* its input, -1 if none */
 	struct novnc_client *next;
 } novnc_client;
 
@@ -245,6 +268,273 @@ static void audio_start(novnc_client *c) {
 	send_audio_op(c->cl, 1);	/* stream begin */
 }
 
+/*
+ * Run a short command, collecting its output.  The exit status is not
+ * used, since x11vnc may be ignoring SIGCHLD.
+ */
+static void run_command(char *const argv[], char *out, size_t size) {
+	int fds[2], i;
+	size_t used = 0;
+	ssize_t n;
+	pid_t pid;
+
+	out[0] = '\0';
+	if (pipe(fds) != 0) {
+		return;
+	}
+	pid = fork();
+	if (pid == 0) {
+		dup2(fds[1], 1);
+		for (i = 3; i < 1024; i++) {
+			close(i);
+		}
+		alarm(5);	/* survives exec: never hang x11vnc */
+		execvp(argv[0], argv);
+		_exit(127);
+	}
+	close(fds[1]);
+	if (pid > 0) {
+		while (used + 1 < size) {
+			n = read(fds[0], out + used, size - used - 1);
+			if (n < 0 && errno == EINTR) {
+				continue;
+			}
+			if (n <= 0) {
+				break;
+			}
+			used += n;
+		}
+		out[used] = '\0';
+		close(fds[0]);
+		waitpid(pid, NULL, 0);
+	} else {
+		close(fds[0]);
+	}
+}
+
+/* is there a sink or source with exactly this name? */
+static int pulse_has(const char *kind, const char *name) {
+	char *argv[] = { "pactl", "list", "short", (char *) kind, NULL };
+	char out[16384], field[128];
+
+	run_command(argv, out, sizeof(out));
+	snprintf(field, sizeof(field), "\t%s\t", name);
+	return strstr(out, field) != NULL;
+}
+
+static long pulse_load(char *const argv[]) {
+	char out[256], *end;
+	long id;
+
+	run_command(argv, out, sizeof(out));
+	id = strtol(out, &end, 10);
+	return (end != out && id >= 0) ? id : -1;
+}
+
+static void pulse_unload(long *id) {
+	char num[32], out[64];
+	char *argv[] = { "pactl", "unload-module", num, NULL };
+
+	if (*id >= 0) {
+		snprintf(num, sizeof(num), "%ld", *id);
+		run_command(argv, out, sizeof(out));
+		*id = -1;
+	}
+}
+
+static void mic_remove_device(void) {
+	pulse_unload(&mic_source_module);
+	pulse_unload(&mic_sink_module);
+}
+
+/*
+ * Client audio is played into a private null sink.  Applications record
+ * from a source that mirrors it.  Existing devices of these names (made
+ * by the administrator) are used as they are.
+ */
+static int mic_setup_device(void) {
+	char *sink[] = { "pactl", "load-module", "module-null-sink",
+	    "sink_name=" MIC_SINK,
+	    "sink_properties=device.description=noVNC-microphone-input",
+	    NULL };
+	char *source[] = { "pactl", "load-module", "module-remap-source",
+	    "master=" MIC_SINK ".monitor", "source_name=" MIC_SOURCE,
+	    "source_properties=device.description=noVNC-microphone", NULL };
+	char *get_default[] = { "pactl", "get-default-sink", NULL };
+	char out[512];
+
+	if (!pulse_has("sinks", MIC_SINK)) {
+		mic_source_module = -1;
+		mic_sink_module = pulse_load(sink);
+	}
+	if (pulse_has("sinks", MIC_SINK) &&
+	    !pulse_has("sources", MIC_SOURCE)) {
+		mic_source_module = pulse_load(source);
+	}
+	if (!pulse_has("sinks", MIC_SINK) ||
+	    !pulse_has("sources", MIC_SOURCE)) {
+		rfbLog("novnc: could not create the virtual microphone, not "
+		    "offering it (needs pactl, pacat and a sound server)\n");
+		mic_remove_device();
+		return 0;
+	}
+	/* otherwise desktop sound would go to, and echo from, the mic */
+	run_command(get_default, out, sizeof(out));
+	out[strcspn(out, "\r\n")] = '\0';
+	if (!strcmp(out, MIC_SINK)) {
+		rfbLog("novnc: the microphone sink would be the default "
+		    "output, not offering it. Set up a different default "
+		    "sink first\n");
+		mic_remove_device();
+		return 0;
+	}
+	return 1;
+}
+
+static void mic_stop(novnc_client *c) {
+	if (c->mic_fd >= 0) {
+		stop_capture(c->mic_pid, c->mic_fd);
+		c->mic_fd = -1;
+		c->mic_pid = 0;
+		rfbLog("novnc: microphone stopped\n");
+	}
+}
+
+/* tell the client that the microphone is not (or no longer) working */
+static void send_mic_stopped(rfbClientPtr cl) {
+	unsigned char buf[4] = { MSG_QEMU, MIC_SUBTYPE, 0, 0 };
+	send_msg(cl, buf, sizeof(buf));
+}
+
+static void mic_start(novnc_client *c) {
+	int fds[2];
+	pid_t pid;
+
+	if (c->mic_fd >= 0) {
+		return;
+	}
+	/* check again: playing to a missing sink may use the speakers */
+	if (!mic_setup_device() || pipe(fds) != 0) {
+		send_mic_stopped(c->cl);
+		return;
+	}
+	pid = fork();
+	if (pid < 0) {
+		rfbLogPerror("novnc: fork");
+		close(fds[0]);
+		close(fds[1]);
+		send_mic_stopped(c->cl);
+		return;
+	}
+	if (pid == 0) {
+		int i;
+#ifdef __linux__
+		prctl(PR_SET_PDEATHSIG, SIGKILL);
+#endif
+		dup2(fds[0], 0);
+		dup2(2, 1);
+		for (i = 3; i < 1024; i++) {
+			close(i);
+		}
+		execlp("pacat", "pacat", "--playback", "--raw",
+		    "--format=s16le", "--rate=16000", "--channels=1",
+		    "--device=" MIC_SINK, "--latency-msec=60", (char *) NULL);
+		perror("novnc: cannot run pacat");
+		_exit(127);
+	}
+	close(fds[0]);
+	fcntl(fds[1], F_SETFL, fcntl(fds[1], F_GETFL, 0) | O_NONBLOCK);
+#ifdef F_SETPIPE_SZ
+	/* about a quarter second, so delay cannot build up */
+	fcntl(fds[1], F_SETPIPE_SZ, 8192);
+#endif
+	c->mic_pid = pid;
+	c->mic_fd = fds[1];
+	rfbLog("novnc: microphone started for %s\n", c->cl->host);
+}
+
+static void mic_write(novnc_client *c, const unsigned char *data, int len) {
+	while (len > 0 && c->mic_fd >= 0) {
+		/* writes up to PIPE_BUF are all or nothing */
+		int part = len > 4096 ? 4096 : len;
+		ssize_t n = write(c->mic_fd, data, part);
+
+		if (n < 0 && errno == EINTR) {
+			continue;
+		}
+		if (n < 0 && errno == EAGAIN) {
+			return;		/* playback is behind: drop */
+		}
+		if (n <= 0) {
+			rfbLog("novnc: microphone playback failed\n");
+			mic_stop(c);
+			send_mic_stopped(c->cl);
+			return;
+		}
+		data += n;
+		len -= n;
+	}
+}
+
+/* the microphone is input, so view only rules apply to it */
+static int mic_allowed(rfbClientPtr cl) {
+	return !view_only && !cl->viewOnly && !unixpw_in_progress;
+}
+
+static void handle_mic(rfbClientPtr cl, novnc_client *c, int op) {
+	unsigned char head[4], data[MIC_MAX_CHUNK];
+	uint32_t len;
+
+	if (!c->mic_announced || op > MIC_DATA) {
+		rfbLog("novnc: unexpected microphone message\n");
+		rfbCloseClient(cl);
+		return;
+	}
+	if (op == MIC_DATA) {
+		if (!read_msg(cl, head, sizeof(head))) {
+			return;
+		}
+		len = get32(head);
+		if (len > MIC_MAX_CHUNK || (len & 1)) {
+			rfbLog("novnc: bad microphone data length\n");
+			rfbCloseClient(cl);
+			return;
+		}
+		if (!read_msg(cl, data, len)) {
+			return;
+		}
+		/* view only clients may not feed input to applications */
+		if (mic_allowed(cl)) {
+			mic_write(c, data, len);
+		}
+	} else if (op == MIC_START) {
+		if (!mic_allowed(cl)) {
+			send_mic_stopped(cl);
+		} else {
+			mic_start(c);
+		}
+	} else {
+		mic_stop(c);
+	}
+}
+
+/* an empty rectangle tells the client that the microphone can be used */
+static void announce_mic(rfbClientPtr cl) {
+	unsigned char buf[16];
+	memset(buf, 0, sizeof(buf));
+	put16(buf + 2, 1);
+	put32(buf + 12, (uint32_t) ENC_NOVNC_MIC);
+	send_msg(cl, buf, sizeof(buf));
+}
+
+void novnc_cleanup(void) {
+	novnc_client *c;
+	for (c = clients; c != NULL; c = c->next) {
+		mic_stop(c);
+	}
+	mic_remove_device();
+}
+
 static int writable(int sock) {
 	fd_set set;
 	struct timeval tv = { 0, 0 };
@@ -320,6 +610,7 @@ static novnc_client *new_data(rfbClientPtr cl, void **data) {
 		c->channels = 2;
 		c->frequency = 44100;
 		c->fd = -1;
+		c->mic_fd = -1;
 		c->next = clients;
 		clients = c;
 		*data = c;
@@ -335,6 +626,19 @@ static rfbBool ext_new_client(rfbClientPtr cl, void **data) {
 
 static rfbBool ext_encoding(rfbClientPtr cl, void **data, int encoding) {
 	novnc_client *c;
+
+	if (encoding == ENC_NOVNC_MIC) {
+		c = (novnc_client *) *data;
+		if (novnc_mic && !use_threads && !view_only && !cl->viewOnly &&
+		    (c == NULL || !c->mic_announced) && mic_setup_device()) {
+			c = new_data(cl, data);
+			if (c != NULL) {
+				c->mic_announced = 1;
+				announce_mic(cl);
+			}
+		}
+		return TRUE;
+	}
 
 	if (encoding != ENC_FENCE &&
 	    !(encoding == ENC_QEMU_AUDIO && novnc_audio && !use_threads)) {
@@ -395,6 +699,10 @@ static void handle_qemu(rfbClientPtr cl, novnc_client *c) {
 		return;
 	}
 	op = (head[1] << 8) | head[2];
+	if (head[0] == MIC_SUBTYPE) {
+		handle_mic(cl, c, op);
+		return;
+	}
 	if (head[0] != 1 || op > 2 || !c->audio_announced) {
 		rfbLog("novnc: unsupported QEMU message\n");
 		rfbCloseClient(cl);
@@ -454,6 +762,7 @@ static void ext_close(rfbClientPtr cl, void *data) {
 		return;
 	}
 	audio_stop(c);
+	mic_stop(c);
 	for (p = &clients; *p != NULL; p = &(*p)->next) {
 		if (*p == c) {
 			*p = c->next;
@@ -463,7 +772,9 @@ static void ext_close(rfbClientPtr cl, void *data) {
 	free(c);
 }
 
-static int encodings[] = { ENC_FENCE, ENC_QEMU_AUDIO, 0 };
+static int encodings[] = {
+	ENC_FENCE, ENC_QEMU_AUDIO, ENC_NOVNC_MIC, 0
+};
 
 static rfbProtocolExtension extension = {
 	ext_new_client,
@@ -587,5 +898,8 @@ void novnc_init(rfbScreenInfoPtr s) {
 	}
 	if (novnc_audio && use_threads) {
 		rfbLog("novnc: -novnc_audio is not supported with -threads\n");
+	}
+	if (novnc_mic && use_threads) {
+		rfbLog("novnc: -novnc_mic is not supported with -threads\n");
 	}
 }

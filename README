@@ -17,7 +17,7 @@ All rights reserved.
 
 ## noVNC extensions
 
-This branch adds audio, file and clipboard transfer and lag measurement for
+This branch adds audio, microphone, file and clipboard transfer and lag measurement for
 https://github.com/Ryansjm/noVNC (branch `audio-files-clipboard`).
 See [SETUP.md](SETUP.md) and [FEATURES.md](FEATURES.md).
 

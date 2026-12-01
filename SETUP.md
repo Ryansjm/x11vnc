@@ -22,6 +22,9 @@ This is a new, empty Linux desktop. It does **not** show your host's screen.
     echo "$NOVNC_FILE_TOKEN"
     docker compose up --build
 
+The microphone is enabled in this desktop: click its button in noVNC, and
+applications inside the container receive it as their default input.
+
 Open http://localhost:6080/vnc.html and enter the VNC password. In the Files
 panel the URL is already filled in; paste the token. Transferred files are in
 `/shared` inside the desktop (a Docker volume; `docker compose cp` copies from
@@ -60,6 +63,7 @@ sound server.
 | Flag | Effect |
 |---|---|
 | `-novnc_audio` | offers desktop audio, if capture works |
+| `-novnc_mic` | lets noVNC send your microphone to the desktop (off unless given) |
 | `-novnc_files DIR` | starts the helper, sharing DIR (needed for the Files panel) |
 | `-novnc_clipboard` | lets the helper use the clipboard (Unicode text, PNG images) |
 | `-novnc_files_origin URL` | needed if you open noVNC from anything other than port 6080 on `localhost` or `127.0.0.1` |
@@ -73,6 +77,36 @@ keeps it out of the process list. To run it by hand, for example next to
 another VNC server:
 
     NOVNC_FILE_TOKEN=... novnc-file-server --clipboard ~/shared
+
+### Microphone
+
+Add `-novnc_mic` to the x11vnc command, connect, and click the microphone
+button in noVNC's control bar. The button only appears if the server offers
+the feature, and the microphone is off each time you connect.
+
+On the remote desktop it is an input device called `novnc_mic` (shown as
+"noVNC-microphone" in some applications). Select it in the application, or
+make it the default:
+
+    pactl set-default-source novnc_mic
+
+To check that sound arrives, record a few seconds while speaking:
+
+    timeout 5 parec -d novnc_mic --file-format=wav test.wav
+
+* Browsers allow microphone access only over HTTPS or on `localhost`. The SSH
+  tunnel below counts as `localhost`; plain `http://some-other-host` does not.
+* While the device exists, some desktops may pick it as the default input
+  instead of your real microphone. Check your sound settings.
+* x11vnc creates the device when a noVNC client that may use it connects, and
+  removes it when it exits normally or is stopped with Ctrl-C or SIGTERM.
+  After `kill -9` or a crash it stays until the sound server restarts; it is
+  reused by the next run.
+* It is not offered if its internal sink `novnc_mic_sink` would be your
+  default output, for example on a machine with no other sound output. Create
+  another sink and make it the default:
+  `pactl load-module module-null-sink sink_name=vnc` and
+  `pactl set-default-sink vnc`.
 
 ### Start automatically (systemd user services)
 
@@ -107,7 +141,7 @@ windows, not your whole desktop, and these changes do not alter that. Options:
 * Use a Wayland VNC server instead: for example `wayvnc` on wlroots
   compositors such as Sway, or your desktop's own remote desktop service.
   noVNC can connect to VNC servers, but the audio here is x11vnc (or QEMU)
-  only.
+  only, and the microphone is x11vnc only.
 * Next to such a server, the file helper can be run by hand. With
   `WAYLAND_DISPLAY` set it uses `wl-copy` / `wl-paste` (package
   `wl-clipboard`). This path is **untested**.

@@ -33,6 +33,7 @@ so, delete this exception statement from your version.
 /* -- cleanup.c -- */
 
 #include "x11vnc.h"
+#include "novnc_ext.h"
 #include "xwrappers.h"
 #include "xdamage.h"
 #include "remote.h"
@@ -162,6 +163,8 @@ void clean_up_exit(int ret) {
 
 	/* remove the shm areas: */
 	clean_shm(0);
+
+	novnc_cleanup();
 
 	stop_stunnel();
 	if (use_openssl) {
@@ -577,6 +580,9 @@ static void interrupted (int sig) {
 	}
 	/* remove the shm areas with quick=1: */
 	clean_shm(1);
+
+	/* the virtual microphone lives in the sound server, not in us */
+	novnc_cleanup();
 
 	if (sig == -1) {
 		/* not worth trying any more cleanup, X server probably gone */

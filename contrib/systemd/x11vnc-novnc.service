@@ -1,5 +1,6 @@
 # User service: shares your X11 desktop, with the file helper.
 # Install and usage: see SETUP.md
+# To accept the browser's microphone, add -novnc_mic to ExecStart
 [Unit]
 Description=x11vnc with noVNC audio, files and clipboard
 After=graphical-session.target
