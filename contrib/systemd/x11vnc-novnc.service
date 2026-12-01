@@ -1,0 +1,19 @@
+# User service: shares your X11 desktop, with the file helper.
+# Install and usage: see SETUP.md
+[Unit]
+Description=x11vnc with noVNC audio, files and clipboard
+After=graphical-session.target
+
+[Service]
+Environment=DISPLAY=:0
+EnvironmentFile=%h/.config/x11vnc-novnc/env
+ExecStartPre=/bin/mkdir -p %h/shared
+ExecStart=/usr/local/bin/x11vnc -display ${DISPLAY} -localhost -rfbport 5900 \
+    -rfbauth %h/.vnc/passwd -forever -shared \
+    -novnc_audio -novnc_files %h/shared -novnc_clipboard \
+    -novnc_files_helper /usr/local/bin/novnc-file-server
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -30,11 +30,18 @@
 
 #define AUDIO_CHUNK 4096
 
+#define PROBE_MS      1000	/* longest wait when testing capture */
+#define PROBE_CACHE   30.0	/* seconds a probe result is reused */
+#define RESTART_DELAY 2.0	/* seconds before capture is restarted */
+#define MAX_RESTARTS  5		/* consecutive, without any data */
+
 int novnc_audio = 0;
 char *novnc_audio_source = NULL;
 char *novnc_files_dir = NULL;
 char *novnc_files_origin = NULL;
 char *novnc_files_helper = NULL;
+char *novnc_files_listen = NULL;
+int novnc_clipboard = 0;
 
 typedef struct novnc_client {
 	rfbClientPtr cl;
@@ -44,6 +51,8 @@ typedef struct novnc_client {
 	int frequency;
 	pid_t pid;		/* capture process, 0 if none */
 	int fd;			/* its output, -1 if none */
+	int restarts;
+	double restart_at;	/* 0 if no restart is pending */
 	struct novnc_client *next;
 } novnc_client;
 
@@ -120,42 +129,27 @@ static void announce_audio(rfbClientPtr cl) {
 
 static void start_file_helper(void);
 
-static void audio_stop(novnc_client *c) {
-	if (c->fd >= 0) {
-		close(c->fd);
-		c->fd = -1;
-	}
-	if (c->pid > 0) {
-		/* SIGKILL so that the wait cannot hang */
-		kill(c->pid, SIGKILL);
-		waitpid(c->pid, NULL, 0);
-		c->pid = 0;
-	}
-}
-
-static void audio_start(novnc_client *c) {
+/* returns the capture process and the read end of its output */
+static pid_t spawn_capture(int frequency, int channels, int *out) {
 	int fds[2];
 	pid_t pid;
 	char rate[32], chans[32], device[512];
 
-	if (c->fd >= 0) {
-		return;
-	}
-	snprintf(rate, sizeof(rate), "--rate=%d", c->frequency);
-	snprintf(chans, sizeof(chans), "--channels=%d", c->channels);
+	snprintf(rate, sizeof(rate), "--rate=%d", frequency);
+	snprintf(chans, sizeof(chans), "--channels=%d", channels);
 	snprintf(device, sizeof(device), "--device=%s",
 	    novnc_audio_source ? novnc_audio_source : "@DEFAULT_MONITOR@");
 
 	if (pipe(fds) != 0) {
 		rfbLogPerror("novnc: pipe");
-		return;
+		return -1;
 	}
 	pid = fork();
 	if (pid < 0) {
 		rfbLogPerror("novnc: fork");
 		close(fds[0]);
 		close(fds[1]);
-		return;
+		return -1;
 	}
 	if (pid == 0) {
 		int i;
@@ -167,6 +161,7 @@ static void audio_start(novnc_client *c) {
 		for (i = 3; i < 1024; i++) {
 			close(i);
 		}
+		/* works with PulseAudio and with pipewire-pulse */
 		execlp("parec", "parec", "--raw", "--format=s16le", rate,
 		    chans, device, "--latency-msec=40", (char *) NULL);
 		perror("novnc: cannot run parec");
@@ -174,8 +169,77 @@ static void audio_start(novnc_client *c) {
 	}
 	close(fds[1]);
 	fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL, 0) | O_NONBLOCK);
-	c->pid = pid;
-	c->fd = fds[0];
+	*out = fds[0];
+	return pid;
+}
+
+static void stop_capture(pid_t pid, int fd) {
+	close(fd);
+	/* SIGKILL so that the wait cannot hang */
+	kill(pid, SIGKILL);
+	waitpid(pid, NULL, 0);
+}
+
+/*
+ * Only offer audio if capture really works, so that clients don't show a
+ * button that does nothing. A broken setup makes parec exit quickly.
+ */
+static int audio_available(void) {
+	static double checked = 0.0;
+	static int result = 0;
+	pid_t pid;
+	int fd, waited, ok = 1;
+	char buf[256];
+
+	if (checked != 0.0 && dnow() < checked + PROBE_CACHE) {
+		return result;
+	}
+	pid = spawn_capture(44100, 2, &fd);
+	if (pid < 0) {
+		return 0;
+	}
+	for (waited = 0; waited < PROBE_MS; waited += 20) {
+		int n = read(fd, buf, sizeof(buf));
+		if (n > 0) {
+			break;
+		}
+		if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
+			ok = 0;
+			break;
+		}
+		usleep(20 * 1000);
+	}
+	stop_capture(pid, fd);
+	checked = dnow();
+	result = ok;
+	if (!ok) {
+		rfbLog("novnc: audio capture does not work, not offering "
+		    "audio (is parec installed and a sound server running "
+		    "for this user?)\n");
+	}
+	return ok;
+}
+
+static void audio_stop(novnc_client *c) {
+	c->restart_at = 0.0;
+	if (c->fd >= 0) {
+		stop_capture(c->pid, c->fd);
+		c->fd = -1;
+		c->pid = 0;
+	}
+}
+
+static void audio_start(novnc_client *c) {
+	if (c->fd >= 0) {
+		return;
+	}
+	c->restart_at = 0.0;
+	c->pid = spawn_capture(c->frequency, c->channels, &c->fd);
+	if (c->pid < 0) {
+		c->pid = 0;
+		c->fd = -1;
+		return;
+	}
 	rfbLog("novnc: audio started for %s (%d Hz, %d channels)\n",
 	    c->cl->host, c->frequency, c->channels);
 	send_audio_op(c->cl, 1);	/* stream begin */
@@ -202,6 +266,10 @@ void novnc_audio_pump(void) {
 		int i;
 		next = c->next;
 
+		if (c->restart_at != 0.0 && dnow() >= c->restart_at) {
+			audio_start(c);
+		}
+
 		/* bounded, so audio cannot starve the screen updates */
 		for (i = 0; i < 16 && c->fd >= 0; i++) {
 			unsigned char buf[8 + AUDIO_CHUNK];
@@ -217,9 +285,15 @@ void novnc_audio_pump(void) {
 			if (n <= 0) {
 				rfbLog("novnc: audio capture ended\n");
 				audio_stop(c);
+				/* e.g. the sound server was restarted */
+				if (c->restarts < MAX_RESTARTS) {
+					c->restarts++;
+					c->restart_at = dnow() + RESTART_DELAY;
+				}
 				send_audio_op(c->cl, 0);	/* stream end */
 				break;
 			}
+			c->restarts = 0;
 			/* drop data rather than block on a slow client */
 			if (!writable(c->cl->sock)) {
 				continue;
@@ -266,6 +340,11 @@ static rfbBool ext_encoding(rfbClientPtr cl, void **data, int encoding) {
 	    !(encoding == ENC_QEMU_AUDIO && novnc_audio && !use_threads)) {
 		/* claim the audio encoding quietly even when disabled */
 		return encoding == ENC_QEMU_AUDIO;
+	}
+	if (encoding == ENC_QEMU_AUDIO &&
+	    (*data == NULL || !((novnc_client *) *data)->audio_announced) &&
+	    !audio_available()) {
+		return TRUE;
 	}
 	c = new_data(cl, data);
 	if (c == NULL) {
@@ -338,11 +417,15 @@ static void handle_qemu(rfbClientPtr cl, novnc_client *c) {
 		c->frequency = freq;
 	} else if (op == 0) {	/* enable */
 		if (!unixpw_in_progress) {
+			c->restarts = 0;
 			audio_start(c);
 		}
-	} else if (c->fd >= 0) {	/* disable */
+	} else {		/* disable */
+		int running = c->fd >= 0;
 		audio_stop(c);
-		send_audio_op(cl, 0);
+		if (running) {
+			send_audio_op(cl, 0);
+		}
 	}
 }
 
@@ -353,7 +436,12 @@ static rfbBool ext_message(rfbClientPtr cl, void *data,
 		return TRUE;
 	}
 	if (msg->type == MSG_QEMU) {
-		handle_qemu(cl, (novnc_client *) data);
+		if (data == NULL) {
+			rfbLog("novnc: unexpected QEMU message\n");
+			rfbCloseClient(cl);
+		} else {
+			handle_qemu(cl, (novnc_client *) data);
+		}
 		return TRUE;
 	}
 	return FALSE;
@@ -433,10 +521,14 @@ static void start_file_helper(void) {
 	pid_t pid;
 	const char *helper = novnc_files_helper ?
 	    novnc_files_helper : "novnc-file-server";
-	const char *origin = novnc_files_origin ?
-	    novnc_files_origin : "http://localhost:6080";
+	const char *display = (dpy != NULL && !raw_fb_str) ?
+	    DisplayString(dpy) : NULL;
 
 	if (started || novnc_files_dir == NULL) {
+		if (!started && novnc_clipboard) {
+			started = 1;
+			rfbLog("novnc: -novnc_clipboard needs -novnc_files\n");
+		}
 		return;
 	}
 	started = 1;
@@ -446,7 +538,8 @@ static void start_file_helper(void) {
 		return;
 	}
 	if (pid == 0) {
-		int i;
+		const char *args[12];
+		int i, n = 0;
 #ifdef __linux__
 		prctl(PR_SET_PDEATHSIG, SIGTERM);
 #endif
@@ -455,9 +548,27 @@ static void start_file_helper(void) {
 		for (i = 3; i < 1024; i++) {
 			close(i);
 		}
+		/* the clipboard tools must use the display we are serving */
+		if (display != NULL) {
+			setenv("DISPLAY", display, 1);
+		}
+		args[n++] = helper;
+		if (novnc_files_origin != NULL) {
+			args[n++] = "--origin";
+			args[n++] = novnc_files_origin;
+		}
+		if (novnc_files_listen != NULL) {
+			args[n++] = "--host";
+			args[n++] = novnc_files_listen;
+		}
+		if (novnc_clipboard) {
+			args[n++] = "--clipboard";
+		}
 		/* "--" keeps the directory from being read as an option */
-		execlp(helper, helper, "--origin", origin, "--",
-		    novnc_files_dir, (char *) NULL);
+		args[n++] = "--";
+		args[n++] = novnc_files_dir;
+		args[n] = NULL;
+		execvp(helper, (char * const *) args);
 		perror("novnc: cannot run the file helper");
 		_exit(127);
 	}

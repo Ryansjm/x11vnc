@@ -1,0 +1,12 @@
+# User service: serves the noVNC pages and bridges WebSockets to x11vnc
+[Unit]
+Description=noVNC web client (websockify)
+
+[Service]
+EnvironmentFile=%h/.config/x11vnc-novnc/env
+ExecStart=/usr/bin/websockify --web ${NOVNC_DIR} 127.0.0.1:6080 localhost:5900
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

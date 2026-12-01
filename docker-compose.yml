@@ -1,37 +1,46 @@
-version: "3.8"
+# A virtual Linux desktop in containers, used through noVNC.
+# This does NOT share the host's screen; for that see contrib/systemd/.
+#
+#   VNC_PASSWORD=... NOVNC_FILE_TOKEN=... docker compose up --build
+#
+# then open http://localhost:6080/vnc.html
 
-# Example stack: x11vnc + file server + websockify/noVNC
-# This is a starting point, not production-ready. Fix auth, volumes, and network before you expose it.
+x-image: &image
+  image: x11vnc-novnc
+  restart: unless-stopped
+  init: true
 
 services:
-  x11vnc:
-    # Build from this branch or use a pre-built image that includes the misc helpers
+  desktop:        # Xvfb, PulseAudio and x11vnc
+    <<: *image
     build: .
-    network_mode: host
+    command: desktop
     environment:
-      - DISPLAY=:0
+      # VNC authentication only uses the first 8 characters
+      VNC_PASSWORD: ${VNC_PASSWORD:?set VNC_PASSWORD}
     volumes:
-      - /tmp/.X11-unix:/tmp/.X11-unix:rw
-      - ./vnc-files:/files
-    # Adjust the command for your environment
-    command: >
-      x11vnc -display :0 -forever -shared -rfbport 5900
-            -o /var/log/x11vnc.log
+      - x11:/tmp/.X11-unix
+      - shared:/shared
 
-  file-server:
-    image: python:3.12-slim
-    network_mode: host
+  files:          # file transfer and clipboard images
+    <<: *image
+    command: files
+    depends_on: [desktop]
+    environment:
+      NOVNC_FILE_TOKEN: ${NOVNC_FILE_TOKEN:?set NOVNC_FILE_TOKEN}
+    ports:
+      - "127.0.0.1:6081:6081"
     volumes:
-      - ./vnc-files:/files
-      - ./misc/novnc-file-server:/file_server.py:ro
-    command: >
-      python3 /file_server.py
-      --port 8080
-      --token changeme
-      --root /files
+      - x11:/tmp/.X11-unix
+      - shared:/shared
 
-  # Point browser at http://host:6080/vnc.html (or serve the noVNC tree yourself)
-  websockify:
-    image: novnc/websockify
-    network_mode: host
-    command: "6080 localhost:5900"
+  web:            # websockify and the noVNC pages
+    <<: *image
+    command: web
+    depends_on: [desktop]
+    ports:
+      - "127.0.0.1:6080:6080"
+
+volumes:
+  x11:
+  shared:         # /shared in the desktop and files containers

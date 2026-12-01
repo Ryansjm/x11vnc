@@ -1,40 +1,114 @@
-# Setup with the companion noVNC fork
+# Setup: x11vnc + noVNC
 
-## Goal
-Make the noVNC Files panel work out of the box and give a sane modern way to run the stack.
+Use these two branches together:
 
-## Exact flags for the file panel
+| Repository | Branch |
+|---|---|
+| https://github.com/Ryansjm/x11vnc | `novnc-features` |
+| https://github.com/Ryansjm/noVNC | `audio-files-clipboard` |
 
-1. Start x11vnc (example):
-```bash
-x11vnc -display :0 -forever -shared -rfbport 5900 \
-  -localhost   # or drop this if you want direct access
-```
+| Port | What | Started by |
+|---|---|---|
+| 5900 | VNC | x11vnc |
+| 6080 | noVNC pages and WebSocket bridge | `novnc_proxy` / websockify |
+| 6081 | files and clipboard | `novnc-file-server` |
 
-2. Start the file server (from this repo or the noVNC one):
-```bash
-python3 misc/novnc-file-server --port 8080 --token YOUR_SECRET --root /var/tmp/vnc-files
-# or
-python3 /path/to/noVNC/utils/file_server.py --port 8080 --token YOUR_SECRET --root /var/tmp/vnc-files
-```
+## A. Virtual desktop in Docker
 
-3. In the noVNC UI Files panel:
-- File server URL: `http://HOST:8080`
-- Access token: `YOUR_SECRET`
+This is a new, empty Linux desktop. It does **not** show your host's screen.
 
-That is the entire integration. No special x11vnc RFB extension is required for the HTTP file panel.
+    export VNC_PASSWORD='choose-one'              # only 8 characters count
+    export NOVNC_FILE_TOKEN=$(openssl rand -hex 24)
+    echo "$NOVNC_FILE_TOKEN"
+    docker compose up --build
 
-## docker-compose (example)
+Open http://localhost:6080/vnc.html and enter the VNC password. In the Files
+panel the URL is already filled in; paste the token. Transferred files are in
+`/shared` inside the desktop (a Docker volume; `docker compose cp` copies from
+it). `docker compose down -v` deletes that volume.
 
-See `docker-compose.yml` in this branch. It wires:
-- x11vnc
-- the file server
-- websockify / noVNC front-end
+Ports are published on the host's localhost only. The image build downloads
+the noVNC branch from GitHub.
 
-## systemd unit (example)
+## B. Share your real X11 desktop
 
-See `x11vnc-novnc.service`. Adjust paths and user.
+    sudo apt install build-essential autoconf automake pkg-config \
+      libvncserver-dev libx11-dev libxtst-dev libxext-dev libxdamage-dev \
+      libxfixes-dev libxrandr-dev libxinerama-dev libxi-dev libssl-dev \
+      pulseaudio-utils xclip websockify python3
+    autoreconf -fi && ./configure && make
+    sudo make install        # installs x11vnc and novnc-file-server
 
-## Audio / Clipboard reality check
-- Audio: still half-assed. Button exists on client, capture + encoding on server does not.
-- Clipboard: text is usable, binary/images are not reliable. Fix it properly or stop advertising it as done.
+    mkdir -p ~/.vnc ~/shared
+    x11vnc -storepasswd ~/.vnc/passwd
+    x11vnc -display :0 -localhost -rfbport 5900 -rfbauth ~/.vnc/passwd \
+      -forever -shared \
+      -novnc_audio -novnc_files ~/shared -novnc_clipboard
+
+In another terminal, in your noVNC checkout:
+
+    ./utils/novnc_proxy --vnc localhost:5900 --listen localhost:6080
+
+Open http://localhost:6080/vnc.html. Open the Files panel and paste the access
+token that x11vnc printed.
+
+Run x11vnc as your desktop user, not with `sudo`, or it cannot reach your
+sound server.
+
+### The flags
+
+| Flag | Effect |
+|---|---|
+| `-novnc_audio` | offers desktop audio, if capture works |
+| `-novnc_files DIR` | starts the helper, sharing DIR (needed for the Files panel) |
+| `-novnc_clipboard` | lets the helper use the clipboard (Unicode text, PNG images) |
+| `-novnc_files_origin URL` | needed if you open noVNC from anything other than port 6080 on `localhost` or `127.0.0.1` |
+| `-novnc_files_helper PATH` | needed if the helper is not in `PATH` |
+| `-novnc_files_listen ADDR` | helper listen address, default `127.0.0.1` |
+| `-novnc_audio_source NAME` | capture something other than `@DEFAULT_MONITOR@` |
+
+The helper has no `--token` or `--root` options. The directory is a plain
+argument and the token comes from `NOVNC_FILE_TOKEN` (random if unset), which
+keeps it out of the process list. To run it by hand, for example next to
+another VNC server:
+
+    NOVNC_FILE_TOKEN=... novnc-file-server --clipboard ~/shared
+
+### Start automatically (systemd user services)
+
+    mkdir -p ~/.config/systemd/user ~/.config/x11vnc-novnc
+    cp contrib/systemd/*.service ~/.config/systemd/user/
+    cp contrib/systemd/env.example ~/.config/x11vnc-novnc/env
+    chmod 600 ~/.config/x11vnc-novnc/env
+    # edit that file: set NOVNC_FILE_TOKEN and NOVNC_DIR
+    systemctl --user daemon-reload
+    systemctl --user enable --now x11vnc-novnc novnc-web
+
+Create `~/.vnc/passwd` first, as above. If x11vnc cannot open the display, set
+`DISPLAY` and `XAUTHORITY` in the env file (`echo $DISPLAY $XAUTHORITY` in a
+desktop terminal). These units start with your user session; they do not show
+the login screen.
+
+## Remote access
+
+Everything above listens on localhost and speaks plain HTTP. Tunnel it:
+
+    ssh -L 6080:localhost:6080 -L 6081:localhost:6081 user@host
+
+Then open http://localhost:6080/vnc.html on your own computer. Do not forward
+these ports on your router.
+
+## Wayland
+
+x11vnc is an X11 program. In a Wayland session it can at most see XWayland
+windows, not your whole desktop, and these changes do not alter that. Options:
+
+* Log in to an "Xorg" / "X11" session, if your distribution still has one.
+* Use a Wayland VNC server instead: for example `wayvnc` on wlroots
+  compositors such as Sway, or your desktop's own remote desktop service.
+  noVNC can connect to VNC servers, but the audio here is x11vnc (or QEMU)
+  only.
+* Next to such a server, the file helper can be run by hand. With
+  `WAYLAND_DISPLAY` set it uses `wl-copy` / `wl-paste` (package
+  `wl-clipboard`). This path is **untested**.
+* Use the Docker desktop above, which is independent of the host session.

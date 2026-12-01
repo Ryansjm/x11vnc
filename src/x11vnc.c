@@ -3337,6 +3337,15 @@ int main(int argc, char* argv[]) {
 			novnc_files_origin = strdup(argv[++i]);
 			continue;
 		}
+		if (!strcmp(arg, "-novnc_clipboard")) {
+			novnc_clipboard = 1;
+			continue;
+		}
+		if (!strcmp(arg, "-novnc_files_listen")) {
+			CHECK_ARGC
+			novnc_files_listen = strdup(argv[++i]);
+			continue;
+		}
 		if (!strcmp(arg, "-novnc_files_helper")) {
 			CHECK_ARGC
 			novnc_files_helper = strdup(argv[++i]);

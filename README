@@ -15,6 +15,12 @@ Copyright (C) 2002-2010 Karl J. Runge <runge@karlrunge.com>
 All rights reserved.
 
 
+## noVNC extensions
+
+This branch adds audio, file and clipboard transfer and lag measurement for
+https://github.com/Ryansjm/noVNC (branch `audio-files-clipboard`).
+See [SETUP.md](SETUP.md) and [FEATURES.md](FEATURES.md).
+
 # x11vnc: a VNC server for real X displays
 
 x11vnc allows one to view remotely and interact with real X displays
