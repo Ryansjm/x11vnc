@@ -14,14 +14,18 @@
 
 #include <signal.h>
 #include <sys/wait.h>
+#include <sys/ioctl.h>
 #ifdef __linux__
 #include <sys/prctl.h>
+#include <linux/uinput.h>
+#define NOVNC_UINPUT 1
 #endif
 
 #define ENC_QEMU_AUDIO (-259)
 #define ENC_FENCE      (-312)
 /* private to this x11vnc and its noVNC companion ("nVM1") */
 #define ENC_NOVNC_MIC  0x6e564d31
+#define ENC_NOVNC_PAD  0x6e564d32
 
 /*
  * Microphone messages use type 255 with this submessage, followed by a
@@ -35,6 +39,21 @@
 #define MIC_MAX_CHUNK  8192
 #define MIC_SINK       "novnc_mic_sink"
 #define MIC_SOURCE     "novnc_mic"
+
+/*
+ * Gamepads: type 255, submessage 78 and a 16 bit operation.
+ * Client, state (op 0): index (u8), buttons (u32, bit n is button n of the
+ * browser's "standard" mapping), left X, left Y, right X, right Y (s16, up
+ * is negative) and left and right trigger (u8). Release (op 1): index (u8).
+ * Each becomes a virtual Xbox 360 style controller on this machine.
+ */
+#define PAD_SUBTYPE    78
+#define PAD_STATE      0
+#define PAD_RELEASE    1
+#define PAD_MAX        4	/* per client */
+#define PAD_TOTAL      8	/* all clients */
+#define PAD_STATE_LEN  15
+#define PAD_DEVICE     "/dev/uinput"
 
 #define MSG_FENCE 248
 #define MSG_QEMU  255
@@ -58,10 +77,19 @@ char *novnc_files_helper = NULL;
 char *novnc_files_listen = NULL;
 int novnc_clipboard = 0;
 int novnc_mic = 0;
+int novnc_gamepad = 0;
 
 /* PulseAudio modules that we loaded, or -1 */
 static long mic_sink_module = -1;
 static long mic_source_module = -1;
+
+typedef struct pad_state {
+	int fd;			/* uinput device, -1 if none */
+	uint32_t buttons;
+	int16_t axis[4];
+	unsigned char trigger[2];
+	int hat[2];
+} pad_state;
 
 typedef struct novnc_client {
 	rfbClientPtr cl;
@@ -74,6 +102,8 @@ typedef struct novnc_client {
 	int restarts;
 	double restart_at;	/* 0 if no restart is pending */
 	int mic_announced;
+	int pad_announced;
+	pad_state pads[PAD_MAX];
 	pid_t mic_pid;		/* playback process, 0 if none */
 	int mic_fd;		/* its input, -1 if none */
 	struct novnc_client *next;
@@ -518,19 +548,269 @@ static void handle_mic(rfbClientPtr cl, novnc_client *c, int op) {
 	}
 }
 
-/* an empty rectangle tells the client that the microphone can be used */
-static void announce_mic(rfbClientPtr cl) {
+/* an empty rectangle of this encoding tells the client what can be used */
+static void announce_private(rfbClientPtr cl, int encoding);
+/* (the microphone one, kept under its old name) */
+static void announce_private(rfbClientPtr cl, int encoding) {
 	unsigned char buf[16];
 	memset(buf, 0, sizeof(buf));
 	put16(buf + 2, 1);
-	put32(buf + 12, (uint32_t) ENC_NOVNC_MIC);
+	put32(buf + 12, (uint32_t) encoding);
 	send_msg(cl, buf, sizeof(buf));
+}
+static void announce_mic(rfbClientPtr cl) {
+	announce_private(cl, ENC_NOVNC_MIC);
+}
+
+/* ---- gamepads ---- */
+
+static int pads_open = 0;
+
+#ifdef NOVNC_UINPUT
+
+static void uinput_event(struct input_event *ev, int type, int code,
+    int value) {
+	memset(ev, 0, sizeof(*ev));
+	ev->type = type;
+	ev->code = code;
+	ev->value = value;
+}
+
+static int pad_abs(int fd, int code, int min, int max, int fuzz, int flat) {
+	struct uinput_abs_setup abs;
+
+	memset(&abs, 0, sizeof(abs));
+	abs.code = code;
+	abs.absinfo.minimum = min;
+	abs.absinfo.maximum = max;
+	abs.absinfo.fuzz = fuzz;
+	abs.absinfo.flat = flat;
+	return ioctl(fd, UI_ABS_SETUP, &abs);
+}
+
+/* the Linux button code for each browser button, 0 for none */
+static const int pad_button_code[17] = {
+	BTN_A, BTN_B, BTN_X, BTN_Y, BTN_TL, BTN_TR, 0, 0,
+	BTN_SELECT, BTN_START, BTN_THUMBL, BTN_THUMBR, 0, 0, 0, 0, BTN_MODE
+};
+
+static int pad_create(int number) {
+	struct uinput_setup us;
+	int fd, i, ok = 1;
+
+	fd = open(PAD_DEVICE, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0) {
+		return -1;
+	}
+	ok &= ioctl(fd, UI_SET_EVBIT, EV_KEY) == 0;
+	ok &= ioctl(fd, UI_SET_EVBIT, EV_ABS) == 0;
+	for (i = 0; i < 17; i++) {
+		if (pad_button_code[i]) {
+			ok &= ioctl(fd, UI_SET_KEYBIT, pad_button_code[i]) == 0;
+		}
+	}
+	ok &= ioctl(fd, UI_SET_ABSBIT, ABS_X) == 0;
+	ok &= ioctl(fd, UI_SET_ABSBIT, ABS_Y) == 0;
+	ok &= ioctl(fd, UI_SET_ABSBIT, ABS_RX) == 0;
+	ok &= ioctl(fd, UI_SET_ABSBIT, ABS_RY) == 0;
+	ok &= ioctl(fd, UI_SET_ABSBIT, ABS_Z) == 0;
+	ok &= ioctl(fd, UI_SET_ABSBIT, ABS_RZ) == 0;
+	ok &= ioctl(fd, UI_SET_ABSBIT, ABS_HAT0X) == 0;
+	ok &= ioctl(fd, UI_SET_ABSBIT, ABS_HAT0Y) == 0;
+	ok &= pad_abs(fd, ABS_X, -32768, 32767, 16, 128) == 0;
+	ok &= pad_abs(fd, ABS_Y, -32768, 32767, 16, 128) == 0;
+	ok &= pad_abs(fd, ABS_RX, -32768, 32767, 16, 128) == 0;
+	ok &= pad_abs(fd, ABS_RY, -32768, 32767, 16, 128) == 0;
+	ok &= pad_abs(fd, ABS_Z, 0, 255, 0, 0) == 0;
+	ok &= pad_abs(fd, ABS_RZ, 0, 255, 0, 0) == 0;
+	ok &= pad_abs(fd, ABS_HAT0X, -1, 1, 0, 0) == 0;
+	ok &= pad_abs(fd, ABS_HAT0Y, -1, 1, 0, 0) == 0;
+	memset(&us, 0, sizeof(us));
+	/* the identity of an Xbox 360 controller, so games know the layout */
+	us.id.bustype = BUS_USB;
+	us.id.vendor = 0x045e;
+	us.id.product = 0x028e;
+	us.id.version = 0x0110;
+	snprintf(us.name, sizeof(us.name), "noVNC Gamepad %d", number);
+	ok &= ioctl(fd, UI_DEV_SETUP, &us) == 0;
+	ok &= ioctl(fd, UI_DEV_CREATE) == 0;
+	if (!ok) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+static void pad_destroy(pad_state *p) {
+	if (p->fd >= 0) {
+		ioctl(p->fd, UI_DEV_DESTROY);
+		close(p->fd);
+		p->fd = -1;
+		pads_open--;
+	}
+}
+
+/* write the differences to the device as one batch */
+static void pad_update(pad_state *p, uint32_t buttons, const int16_t *axis,
+    const unsigned char *trigger, const int *hat) {
+	struct input_event ev[40];
+	int n = 0, i;
+
+	for (i = 0; i < 17; i++) {
+		if (pad_button_code[i] &&
+		    ((buttons ^ p->buttons) & (1u << i))) {
+			uinput_event(&ev[n++], EV_KEY, pad_button_code[i],
+			    (buttons >> i) & 1);
+		}
+	}
+	for (i = 0; i < 4; i++) {
+		if (axis[i] != p->axis[i]) {
+			static const int code[4] =
+			    { ABS_X, ABS_Y, ABS_RX, ABS_RY };
+			uinput_event(&ev[n++], EV_ABS, code[i], axis[i]);
+		}
+	}
+	for (i = 0; i < 2; i++) {
+		if (trigger[i] != p->trigger[i]) {
+			uinput_event(&ev[n++], EV_ABS, i ? ABS_RZ : ABS_Z,
+			    trigger[i]);
+		}
+		if (hat[i] != p->hat[i]) {
+			uinput_event(&ev[n++], EV_ABS,
+			    i ? ABS_HAT0Y : ABS_HAT0X, hat[i]);
+		}
+	}
+	if (n > 0) {
+		uinput_event(&ev[n++], EV_SYN, SYN_REPORT, 0);
+		/* a pad that is behind is better off losing a report */
+		if (write(p->fd, ev, n * sizeof(ev[0])) < 0 &&
+		    errno != EAGAIN) {
+			rfbLogPerror("novnc: gamepad write");
+		}
+	}
+	p->buttons = buttons;
+	memcpy(p->axis, axis, sizeof(p->axis));
+	memcpy(p->trigger, trigger, sizeof(p->trigger));
+	memcpy(p->hat, hat, sizeof(p->hat));
+}
+
+static int pad_available(void) {
+	static double checked = 0.0;
+	static int result = 0;
+	double now = dnow();
+	int fd;
+
+	if (checked > 0.0 && now - checked < PROBE_CACHE) {
+		return result;
+	}
+	checked = now;
+	fd = open(PAD_DEVICE, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0) {
+		rfbLog("novnc: gamepads are not offered: cannot open %s (%s)\n",
+		    PAD_DEVICE, strerror(errno));
+		result = 0;
+	} else {
+		close(fd);
+		result = 1;
+	}
+	return result;
+}
+
+#else	/* no uinput: nothing to offer */
+
+static void pad_destroy(pad_state *p) {
+	(void) p;
+}
+static int pad_create(int number) {
+	(void) number;
+	return -1;
+}
+static void pad_update(pad_state *p, uint32_t buttons, const int16_t *axis,
+    const unsigned char *trigger, const int *hat) {
+	(void) p; (void) buttons; (void) axis; (void) trigger; (void) hat;
+}
+static int pad_available(void) {
+	return 0;
+}
+
+#endif
+
+static void pads_release(novnc_client *c) {
+	int i;
+	for (i = 0; i < PAD_MAX; i++) {
+		pad_destroy(&c->pads[i]);
+	}
+}
+
+/* like the microphone, this is input and follows the view only rules */
+static int pad_allowed(rfbClientPtr cl) {
+	return !view_only && !cl->viewOnly && !unixpw_in_progress;
+}
+
+static void handle_pad(rfbClientPtr cl, novnc_client *c, int op) {
+	unsigned char data[PAD_STATE_LEN];
+	int16_t axis[4];
+	int hat[2], i, index;
+	uint32_t buttons;
+	pad_state *p;
+
+	if (!c->pad_announced || op > PAD_RELEASE) {
+		rfbLog("novnc: unexpected gamepad message\n");
+		rfbCloseClient(cl);
+		return;
+	}
+	if (!read_msg(cl, data, op == PAD_STATE ? PAD_STATE_LEN : 1)) {
+		return;
+	}
+	index = data[0];
+	if (index >= PAD_MAX) {
+		rfbLog("novnc: bad gamepad number\n");
+		rfbCloseClient(cl);
+		return;
+	}
+	p = &c->pads[index];
+	if (op == PAD_RELEASE) {
+		if (p->fd >= 0) {
+			rfbLog("novnc: gamepad %d removed\n", index + 1);
+		}
+		pad_destroy(p);
+		return;
+	}
+	if (!pad_allowed(cl)) {
+		return;
+	}
+	if (p->fd < 0) {
+		if (pads_open >= PAD_TOTAL) {
+			return;
+		}
+		p->fd = pad_create(index + 1);
+		if (p->fd < 0) {
+			rfbLog("novnc: cannot create a gamepad (%s)\n",
+			    strerror(errno));
+			return;
+		}
+		pads_open++;
+		p->buttons = 0;
+		memset(p->axis, 0, sizeof(p->axis));
+		memset(p->trigger, 0, sizeof(p->trigger));
+		memset(p->hat, 0, sizeof(p->hat));
+		rfbLog("novnc: gamepad %d added for %s\n", index + 1, cl->host);
+	}
+	buttons = get32(data + 1);
+	for (i = 0; i < 4; i++) {
+		axis[i] = (int16_t) ((data[5 + 2 * i] << 8) | data[6 + 2 * i]);
+	}
+	/* the directional pad is buttons 12 to 15: up, down, left, right */
+	hat[0] = ((buttons >> 15) & 1) - ((buttons >> 14) & 1);
+	hat[1] = ((buttons >> 13) & 1) - ((buttons >> 12) & 1);
+	pad_update(p, buttons, axis, data + 13, hat);
 }
 
 void novnc_cleanup(void) {
 	novnc_client *c;
 	for (c = clients; c != NULL; c = c->next) {
 		mic_stop(c);
+		pads_release(c);
 	}
 	mic_remove_device();
 }
@@ -601,6 +881,7 @@ void novnc_audio_pump(void) {
 
 static novnc_client *new_data(rfbClientPtr cl, void **data) {
 	novnc_client *c = (novnc_client *) *data;
+	int i;
 	if (c == NULL) {
 		c = (novnc_client *) calloc(1, sizeof(*c));
 		if (c == NULL) {
@@ -611,6 +892,9 @@ static novnc_client *new_data(rfbClientPtr cl, void **data) {
 		c->frequency = 44100;
 		c->fd = -1;
 		c->mic_fd = -1;
+		for (i = 0; i < PAD_MAX; i++) {
+			c->pads[i].fd = -1;
+		}
 		c->next = clients;
 		clients = c;
 		*data = c;
@@ -635,6 +919,20 @@ static rfbBool ext_encoding(rfbClientPtr cl, void **data, int encoding) {
 			if (c != NULL) {
 				c->mic_announced = 1;
 				announce_mic(cl);
+			}
+		}
+		return TRUE;
+	}
+
+	if (encoding == ENC_NOVNC_PAD) {
+		c = (novnc_client *) *data;
+		if (novnc_gamepad && !use_threads && !view_only &&
+		    !cl->viewOnly && (c == NULL || !c->pad_announced) &&
+		    pad_available()) {
+			c = new_data(cl, data);
+			if (c != NULL) {
+				c->pad_announced = 1;
+				announce_private(cl, ENC_NOVNC_PAD);
 			}
 		}
 		return TRUE;
@@ -703,6 +1001,10 @@ static void handle_qemu(rfbClientPtr cl, novnc_client *c) {
 		handle_mic(cl, c, op);
 		return;
 	}
+	if (head[0] == PAD_SUBTYPE) {
+		handle_pad(cl, c, op);
+		return;
+	}
 	if (head[0] != 1 || op > 2 || !c->audio_announced) {
 		rfbLog("novnc: unsupported QEMU message\n");
 		rfbCloseClient(cl);
@@ -763,6 +1065,7 @@ static void ext_close(rfbClientPtr cl, void *data) {
 	}
 	audio_stop(c);
 	mic_stop(c);
+	pads_release(c);
 	for (p = &clients; *p != NULL; p = &(*p)->next) {
 		if (*p == c) {
 			*p = c->next;
@@ -773,7 +1076,7 @@ static void ext_close(rfbClientPtr cl, void *data) {
 }
 
 static int encodings[] = {
-	ENC_FENCE, ENC_QEMU_AUDIO, ENC_NOVNC_MIC, 0
+	ENC_FENCE, ENC_QEMU_AUDIO, ENC_NOVNC_MIC, ENC_NOVNC_PAD, 0
 };
 
 static rfbProtocolExtension extension = {
@@ -901,5 +1204,8 @@ void novnc_init(rfbScreenInfoPtr s) {
 	}
 	if (novnc_mic && use_threads) {
 		rfbLog("novnc: -novnc_mic is not supported with -threads\n");
+	}
+	if (novnc_gamepad && use_threads) {
+		rfbLog("novnc: -novnc_gamepad is not supported with -threads\n");
 	}
 }

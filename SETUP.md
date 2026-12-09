@@ -63,6 +63,7 @@ sound server.
 | Flag | Effect |
 |---|---|
 | `-novnc_audio` | offers desktop audio, if capture works |
+| `-novnc_gamepad` | lets noVNC present your game controllers as virtual gamepads (off unless given; needs `/dev/uinput`, see below) |
 | `-novnc_mic` | lets noVNC send your microphone to the desktop (off unless given) |
 | `-novnc_files DIR` | starts the helper, sharing DIR (needed for the Files panel) |
 | `-novnc_clipboard` | lets the helper use the clipboard (Unicode text, PNG images) |
@@ -107,6 +108,34 @@ To check that sound arrives, record a few seconds while speaking:
   another sink and make it the default:
   `pactl load-module module-null-sink sink_name=vnc` and
   `pactl set-default-sink vnc`.
+
+### Game controllers
+
+Add `-novnc_gamepad` to the x11vnc command, connect, click the gamepad button
+in noVNC's control bar, then press a button on your controller (browsers only
+show a controller after a first button press). Each controller becomes a
+virtual Xbox 360 style gamepad (`noVNC Gamepad 1` and so on, up to 4 per
+connection and 8 in total) while it is plugged in and forwarding is on.
+
+* **Linux only**, and the user running x11vnc needs write access to
+  `/dev/uinput`. That is normally `root`-only. A rule such as
+  `KERNEL=="uinput", GROUP="input", MODE="0660"` in
+  `/etc/udev/rules.d/99-uinput.rules`, plus adding the user to the `input`
+  group (log in again), does it. If the device cannot be opened, x11vnc logs
+  why and the button does not appear.
+* **Be aware of what that permission is.** Anyone who can write to
+  `/dev/uinput` can create virtual keyboards and mice for the whole computer,
+  not only gamepads. Grant it only to accounts that already control the
+  desktop. The virtual gamepads are visible to every program on the machine.
+* Only controllers with the browser's "standard" layout are used. Others are
+  ignored, with a message.
+* Games must be running on the machine where x11vnc runs. Some read
+  controllers through Steam Input or SDL, which should see these as ordinary
+  Xbox 360 controllers. Check `ls /dev/input/js*` or `evtest`.
+* Forwarding is off until you click the button, is not remembered between
+  connections, and stops (buttons released) when the tab loses focus.
+* Not available to view-only clients or with `-threads`. Not set up for the
+  Docker desktop, whose games and input devices are separate from the host's.
 
 ### Start automatically (systemd user services)
 

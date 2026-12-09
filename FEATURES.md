@@ -32,6 +32,20 @@ Browser to desktop, with `-novnc_mic`. It appears as the input device
   viewers and servers, including QEMU, are not affected.
 * Not available with `-threads`.
 
+## Game controllers
+Browser to desktop, with `-novnc_gamepad` (Linux, needs `/dev/uinput`
+access, see SETUP.md). Each controller with the browser's standard layout
+becomes a virtual Xbox 360 style gamepad: 16 buttons, both sticks, both
+analog triggers and the directional pad.
+
+* Only changes are sent, one small message each (about 20 bytes).
+* If the network falls behind, updates are skipped and the latest state is
+  sent with the next change. Delay has not been measured.
+* Off until you click the button. Treated as input: not for view-only
+  clients, not with `-threads`.
+* Rumble (force feedback) and motion sensors are not forwarded.
+* Private protocol extension, like the microphone.
+
 ## Clipboard
 Two separate mechanisms:
 
@@ -65,3 +79,10 @@ The microphone was tested with Chromium's simulated microphone playing a test
 tone, which arrived on `novnc_mic` with PulseAudio and PipeWire 1.0.5, and in
 the Docker stack. It has not been tried with a physical microphone, with real
 voice applications, or with other browsers.
+
+The gamepads could not be created for real: the test machine's kernel has no
+`/dev/uinput`. They were tested by replacing `/dev/uinput` with a recorder, so
+what x11vnc asks the kernel for (button, stick, trigger and directional-pad
+codes, device identity, creation and removal) is checked, but no real device,
+game, or physical controller was involved. The browser side was tested with
+simulated controllers.
