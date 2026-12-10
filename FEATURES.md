@@ -60,6 +60,16 @@ decodes with WebCodecs.
 * Not offered (and the reason is logged) with `-scale`, `-clip`, `-id`,
   `-sid`, `-blackout`, `-unixpw`, `-threads`, or when ffmpeg is missing. At
   most 4 at once; the ffmpeg process is stopped when the client leaves.
+* Flow control: noVNC reports how much video it has received. x11vnc never
+  keeps more than about 3/4 second of video in flight, so a tunnel or proxy
+  in the middle cannot pile up a growing delay (without this, a link slower
+  than the bit rate gets later and later until it times out or runs out of
+  memory). If that limit is hit twice within 10 seconds, the stream restarts
+  at a lower bit rate, based on what actually arrived (never below 30% of
+  the old rate per step, minimum 200 kbit/s), and the log says so. It does
+  not go back up by itself: turn video off and on again, or change the
+  quality, to start again at the chosen rate. Older noVNC pages that do not
+  send these reports still work, without this protection.
 * Private protocol extension, like the microphone.
 
 ## Clipboard
@@ -86,6 +96,13 @@ Fence support (lag in noVNC's statistics overlay), Dockerfile and
 docker-compose.yml, systemd user units in `contrib/systemd/`.
 
 ## Tested
+Slow links were simulated with a rate-limiting proxy that buffers without
+limit: before the flow control, a 4 Mbit/s stream over 2 Mbit/s fell 15 MB
+(about a minute) behind in 60 seconds; afterwards the backlog stayed under
+about 200 KB. It settled at 1.4 Mbit/s on a 2 Mbit/s link (from the High
+preset in two steps) and 0.7 Mbit/s on a 1 Mbit/s link, at 30 fps, and a
+fast link was left alone. Not tested: packet loss, or real internet paths.
+
 Video: x11vnc with a raw client (frames decode, colours change with the
 screen, resize restarts the stream, the limit of 4, a stuck client does not
 block others, no ffmpeg left behind) and noVNC in Chromium (picture, quality

@@ -43,6 +43,7 @@
 #define VIDEO_MAX_BUFFER (8 * 1024 * 1024)
 #define VIDEO_MAX_OUTQ   (256 * 1024)	/* unsent bytes before dropping */
 #define VIDEO_MAX_PROCS  4
+#define VIDEO_ACK        4	/* from the client: bytes received so far */
 
 /*
  * Microphone messages use type 255 with this submessage, followed by a
@@ -130,6 +131,15 @@ typedef struct novnc_client {
 	int video_need_key;	/* frames were dropped: wait for a key frame */
 	int video_w, video_h;	/* screen size when started */
 	int video_fps, video_kbps;
+	uint32_t video_sent;	/* bytes of video messages sent (wraps) */
+	uint32_t video_acked;	/* bytes the client says it has received */
+	int video_acks;		/* the client sends acknowledgements */
+	int video_overloads;	/* recent times the connection fell behind */
+	double video_overload_t0, video_overload_last, video_shift_t;
+	int video_downshift;	/* restart at a lower bit rate */
+	double video_gp_t;	/* delivery rate measurement: start time, */
+	uint32_t video_gp_b;	/* acked bytes then, */
+	double video_goodput;	/* and the last result in bytes per second */
 	pid_t mic_pid;		/* playback process, 0 if none */
 	int mic_fd;		/* its input, -1 if none */
 	struct novnc_client *next;
@@ -987,13 +997,37 @@ static void handle_video(rfbClientPtr cl, novnc_client *c, int op) {
 	uint32_t kbps;
 	int fps;
 
-	if (!c->video_announced || op > VIDEO_STOP) {
+	if (!c->video_announced || op > VIDEO_ACK) {
 		rfbLog("novnc: unexpected video message\n");
 		rfbCloseClient(cl);
 		return;
 	}
 	if (op == VIDEO_STOP) {
 		video_stop(c);
+		return;
+	}
+	if (op == VIDEO_ACK) {
+		unsigned char a[4];
+		uint32_t v;
+		if (!read_msg(cl, a, sizeof(a))) {
+			return;
+		}
+		v = get32(a);
+		/* ignore numbers from before a restart (ahead of what we sent) */
+		if ((int32_t) (c->video_sent - v) >= 0) {
+			double now = dnow();
+			c->video_acked = v;
+			c->video_acks = 1;
+			if (c->video_gp_t == 0.0 || (int32_t) (v - c->video_gp_b) < 0) {
+				c->video_gp_t = now;
+				c->video_gp_b = v;
+			} else if (now - c->video_gp_t >= 1.0) {
+				c->video_goodput = (double) (uint32_t) (v - c->video_gp_b) /
+				    (now - c->video_gp_t);
+				c->video_gp_t = now;
+				c->video_gp_b = v;
+			}
+		}
 		return;
 	}
 	if (!read_msg(cl, data, sizeof(data))) {
@@ -1006,6 +1040,13 @@ static void handle_video(rfbClientPtr cl, novnc_client *c, int op) {
 	video_stop(c);
 	c->video_fps = fps;
 	c->video_kbps = kbps;
+	c->video_sent = c->video_acked = 0;
+	c->video_acks = 0;
+	c->video_gp_t = 0.0;
+	c->video_goodput = 0.0;
+	c->video_overloads = 0;
+	c->video_shift_t = 0.0;
+	c->video_downshift = 0;
 	if (!video_available() || video_procs() >= VIDEO_MAX_PROCS ||
 	    !video_launch(c)) {
 		send_video_stopped(cl);
@@ -1038,10 +1079,31 @@ static int video_is_key(const unsigned char *b, size_t len) {
 
 static int writable(int sock);
 
+/* The connection (or something between us and the browser, like a tunnel
+ * that buffers) cannot carry the stream. Twice within 10 seconds means the
+ * bit rate is too high for it. */
+static void video_overload(novnc_client *c) {
+	double now = dnow();
+	if (now - c->video_overload_last < 1.0) {
+		return;
+	}
+	c->video_overload_last = now;
+	if (c->video_overloads == 0 || now - c->video_overload_t0 > 10.0) {
+		c->video_overload_t0 = now;
+		c->video_overloads = 0;
+	}
+	c->video_overloads++;
+	if (c->video_overloads >= 2 && now - c->video_shift_t > 5.0 &&
+	    c->video_kbps > 200) {
+		c->video_downshift = 1;
+	}
+}
+
 static int video_send_unit(novnc_client *c, const unsigned char *au,
     size_t len) {
 	unsigned char *msg;
 	int key = video_is_key(au, len), outq = 0, ok;
+	size_t limit = (size_t) c->video_kbps * 125 * 3 / 4;
 
 	if (c->video_need_key && !key) {
 		return 1;
@@ -1056,6 +1118,18 @@ static int video_send_unit(novnc_client *c, const unsigned char *au,
 		c->video_need_key = 1;
 		return 1;
 	}
+	/* with acknowledgements: never more than about 3/4 second of video
+	 * on its way, however much a middle box is willing to buffer */
+	if (limit < 65536) {
+		limit = 65536;
+	}
+	if (c->video_acks &&
+	    (size_t) (uint32_t) (c->video_sent - c->video_acked) + 9 + len >
+	    limit) {
+		c->video_need_key = 1;
+		video_overload(c);
+		return 1;
+	}
 	msg = (unsigned char *) malloc(9 + len);
 	if (msg == NULL) {
 		return 1;
@@ -1068,6 +1142,9 @@ static int video_send_unit(novnc_client *c, const unsigned char *au,
 	memcpy(msg + 9, au, len);
 	ok = send_msg(c->cl, msg, 9 + len);
 	free(msg);
+	if (ok) {
+		c->video_sent += (uint32_t) (9 + len);
+	}
 	if (ok && key) {
 		c->video_need_key = 0;
 	}
@@ -1127,6 +1204,29 @@ static void video_pump(novnc_client *c) {
 			return;
 		}
 		used = e;
+	}
+	if (c->video_downshift) {
+		c->video_downshift = 0;
+		{
+			/* about 60% of the old rate, or less if the measured
+			 * delivery rate says so (but at least 30%) */
+			int hi = c->video_kbps * 6 / 10, lo = c->video_kbps * 3 / 10;
+			int gp = (int) (c->video_goodput * 8 / 1000 * 0.85);
+			int n = (gp > 0 && gp < hi) ? gp : hi;
+			c->video_kbps = n < lo ? lo : n;
+			if (c->video_kbps < 200) {
+				c->video_kbps = 200;
+			}
+		}
+		c->video_shift_t = dnow();
+		c->video_overloads = 0;
+		rfbLog("novnc: the connection to %s cannot carry the video, "
+		    "lowering it to %d kbit/s\n", c->cl->host, c->video_kbps);
+		video_stop(c);
+		if (!video_launch(c)) {
+			send_video_stopped(c->cl);
+		}
+		return;
 	}
 	if (used > 0) {
 		memmove(c->video_buf, c->video_buf + used, c->video_len - used);
