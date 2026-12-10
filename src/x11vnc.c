@@ -3337,6 +3337,10 @@ int main(int argc, char* argv[]) {
 			novnc_files_origin = strdup(argv[++i]);
 			continue;
 		}
+		if (!strcmp(arg, "-novnc_video")) {
+			novnc_video = 1;
+			continue;
+		}
 		if (!strcmp(arg, "-novnc_gamepad")) {
 			novnc_gamepad = 1;
 			continue;

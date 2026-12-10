@@ -46,6 +46,22 @@ analog triggers and the directional pad.
 * Rumble (force feedback) and motion sensors are not forwarded.
 * Private protocol extension, like the microphone.
 
+## Video (H.264)
+With `-novnc_video`, needs `ffmpeg` with libx264 and x11grab. For each
+client that turns it on, x11vnc starts one `ffmpeg` that captures the screen
+and sends H.264 (Constrained Baseline, key frame every 2 seconds) that noVNC
+decodes with WebCodecs.
+
+* Measured: on a full-screen moving test pattern, 9.5 Mbit/s with normal
+  updates against 4.0 Mbit/s in video mode (the "Medium" setting).
+* Off until you click the button. Costs constant CPU while on, and one frame
+  of extra delay. Frames are dropped when the connection falls behind, then
+  it waits for the next key frame.
+* Not offered (and the reason is logged) with `-scale`, `-clip`, `-id`,
+  `-sid`, `-blackout`, `-unixpw`, `-threads`, or when ffmpeg is missing. At
+  most 4 at once; the ffmpeg process is stopped when the client leaves.
+* Private protocol extension, like the microphone.
+
 ## Clipboard
 Two separate mechanisms:
 
@@ -70,6 +86,14 @@ Fence support (lag in noVNC's statistics overlay), Dockerfile and
 docker-compose.yml, systemd user units in `contrib/systemd/`.
 
 ## Tested
+Video: x11vnc with a raw client (frames decode, colours change with the
+screen, resize restarts the stream, the limit of 4, a stuck client does not
+block others, no ffmpeg left behind) and noVNC in Chromium (picture, quality
+change, off, reconnect). Only Chromium and synthetic screens; no other
+browsers, no real network delay. Drag and drop was tested with simulated
+drops (real folder drops not). Paste as typing was checked with `xev`. The
+PWA was checked with Chromium's installability checks and offline start.
+
 Ubuntu 24.04: the Docker stack (PulseAudio, Chromium), and x11vnc on a virtual
 X display with PipeWire 1.0.5. The Docker build used a locally made Ubuntu
 base image. Not tested: a physical desktop, Wayland, other browsers, and the

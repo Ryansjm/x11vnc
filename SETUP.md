@@ -64,6 +64,7 @@ sound server.
 |---|---|
 | `-novnc_audio` | offers desktop audio, if capture works |
 | `-novnc_gamepad` | lets noVNC present your game controllers as virtual gamepads (off unless given; needs `/dev/uinput`, see below) |
+| `-novnc_video` | lets noVNC switch to an H.264 video stream (off unless given; needs `ffmpeg` with libx264 and x11grab) |
 | `-novnc_mic` | lets noVNC send your microphone to the desktop (off unless given) |
 | `-novnc_files DIR` | starts the helper, sharing DIR (needed for the Files panel) |
 | `-novnc_clipboard` | lets the helper use the clipboard (Unicode text, PNG images) |

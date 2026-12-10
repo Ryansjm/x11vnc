@@ -17,6 +17,7 @@ extern char *novnc_files_listen;
 extern int novnc_clipboard;
 extern int novnc_mic;
 extern int novnc_gamepad;
+extern int novnc_video;
 
 extern void novnc_init(rfbScreenInfoPtr s);
 extern void novnc_audio_pump(void);

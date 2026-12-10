@@ -26,6 +26,23 @@
 /* private to this x11vnc and its noVNC companion ("nVM1") */
 #define ENC_NOVNC_MIC  0x6e564d31
 #define ENC_NOVNC_PAD  0x6e564d32
+#define ENC_NOVNC_VIDEO 0x6e564d33
+
+/*
+ * Video: type 255, submessage 79 and a 16 bit operation.
+ * Client: start (op 0: frames per second u8, bitrate in kbit/s u32) or
+ * stop (op 1). Server: one access unit of H.264 in Annex B format (op 2:
+ * key frame flag u8, length u32, data) or "stopped" (op 3).
+ * The picture comes from ffmpeg's x11grab, one process per client.
+ */
+#define VIDEO_SUBTYPE  79
+#define VIDEO_START    0
+#define VIDEO_STOP     1
+#define VIDEO_FRAME    2
+#define VIDEO_STOPPED  3
+#define VIDEO_MAX_BUFFER (8 * 1024 * 1024)
+#define VIDEO_MAX_OUTQ   (256 * 1024)	/* unsent bytes before dropping */
+#define VIDEO_MAX_PROCS  4
 
 /*
  * Microphone messages use type 255 with this submessage, followed by a
@@ -78,6 +95,7 @@ char *novnc_files_listen = NULL;
 int novnc_clipboard = 0;
 int novnc_mic = 0;
 int novnc_gamepad = 0;
+int novnc_video = 0;
 
 /* PulseAudio modules that we loaded, or -1 */
 static long mic_sink_module = -1;
@@ -104,6 +122,14 @@ typedef struct novnc_client {
 	int mic_announced;
 	int pad_announced;
 	pad_state pads[PAD_MAX];
+	int video_announced;
+	pid_t video_pid;	/* ffmpeg, 0 if none */
+	int video_fd;		/* its output, -1 if none */
+	unsigned char *video_buf;
+	size_t video_len, video_cap;
+	int video_need_key;	/* frames were dropped: wait for a key frame */
+	int video_w, video_h;	/* screen size when started */
+	int video_fps, video_kbps;
 	pid_t mic_pid;		/* playback process, 0 if none */
 	int mic_fd;		/* its input, -1 if none */
 	struct novnc_client *next;
@@ -806,11 +832,319 @@ static void handle_pad(rfbClientPtr cl, novnc_client *c, int op) {
 	pad_update(p, buttons, axis, data + 13, hat);
 }
 
+/* ---- video ---- */
+
+static int video_procs(void) {
+	novnc_client *c;
+	int n = 0;
+	for (c = clients; c != NULL; c = c->next) {
+		if (c->video_fd >= 0) {
+			n++;
+		}
+	}
+	return n;
+}
+
+/* Things that would show more than the VNC picture is meant to show */
+static const char *video_setup_problem(void) {
+	if (scaling) {
+		return "it cannot follow -scale";
+	}
+	if (subwin) {
+		return "it cannot follow -id or -sid";
+	}
+	if (clip_str) {
+		return "it cannot follow -clip";
+	}
+	if (blackout_str) {
+		return "it would show the -blackout areas";
+	}
+	if (unixpw) {
+		return "it would show the desktop before the -unixpw login";
+	}
+	return NULL;
+}
+
+static int video_available(void) {
+	static double checked = 0.0;
+	static int result = 0;
+	char *encoder[] = { "ffmpeg", "-hide_banner", "-h", "encoder=libx264",
+	    NULL };
+	char *grab[] = { "ffmpeg", "-hide_banner", "-h", "demuxer=x11grab",
+	    NULL };
+	const char *problem = video_setup_problem();
+	char out[4096];
+
+	if (problem) {
+		if (checked == 0.0) {
+			checked = 1.0;
+			rfbLog("novnc: video is not offered: %s\n", problem);
+		}
+		return 0;
+	}
+	if (checked > 1.0 && dnow() - checked < PROBE_CACHE) {
+		return result;
+	}
+	checked = dnow();
+	result = 0;
+	run_command(encoder, out, sizeof(out));
+	if (!strstr(out, "Encoder libx264")) {
+		rfbLog("novnc: video is not offered: ffmpeg with libx264 was "
+		    "not found\n");
+		return 0;
+	}
+	run_command(grab, out, sizeof(out));
+	if (!strstr(out, "Demuxer x11grab")) {
+		rfbLog("novnc: video is not offered: this ffmpeg has no "
+		    "x11grab\n");
+		return 0;
+	}
+	result = 1;
+	return 1;
+}
+
+static void video_stop(novnc_client *c) {
+	if (c->video_fd >= 0) {
+		stop_capture(c->video_pid, c->video_fd);
+		c->video_fd = -1;
+		c->video_pid = 0;
+		rfbLog("novnc: video stopped for %s\n", c->cl->host);
+	}
+	c->video_len = 0;
+}
+
+static void send_video_stopped(rfbClientPtr cl) {
+	unsigned char buf[4] = { MSG_QEMU, VIDEO_SUBTYPE, 0, VIDEO_STOPPED };
+	send_msg(cl, buf, sizeof(buf));
+}
+
+static int video_launch(novnc_client *c) {
+	int fds[2], keyint;
+	pid_t pid;
+	char fps[16], rate[32], buffer[32], gop[64], display[256], filter[128];
+
+	snprintf(fps, sizeof(fps), "%d", c->video_fps);
+	snprintf(rate, sizeof(rate), "%dk", c->video_kbps);
+	snprintf(buffer, sizeof(buffer), "%dk", c->video_kbps / 2);
+	/* a new key frame every two seconds, to recover from dropped frames */
+	keyint = c->video_fps * 2;
+	snprintf(gop, sizeof(gop),
+	    "keyint=%d:min-keyint=%d:repeat-headers=1", keyint, keyint);
+	snprintf(display, sizeof(display), "%s+0,0", DisplayString(dpy));
+	/* yuv420p needs even sizes */
+	snprintf(filter, sizeof(filter),
+	    "crop=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p");
+
+	if (pipe(fds) != 0) {
+		rfbLogPerror("novnc: pipe");
+		return 0;
+	}
+	pid = fork();
+	if (pid < 0) {
+		rfbLogPerror("novnc: fork");
+		close(fds[0]);
+		close(fds[1]);
+		return 0;
+	}
+	if (pid == 0) {
+		int i, null = open("/dev/null", O_RDONLY);
+#ifdef __linux__
+		prctl(PR_SET_PDEATHSIG, SIGKILL);
+#endif
+		if (null >= 0) {
+			dup2(null, 0);
+		}
+		dup2(fds[1], 1);
+		for (i = 3; i < 1024; i++) {
+			close(i);
+		}
+		execlp("ffmpeg", "ffmpeg", "-nostdin", "-hide_banner",
+		    "-loglevel", "error", "-f", "x11grab", "-framerate", fps,
+		    "-draw_mouse", "0", "-i", display, "-an", "-vf", filter,
+		    "-c:v", "libx264", "-preset", "ultrafast", "-tune",
+		    "zerolatency", "-profile:v", "high", "-b:v", rate,
+		    "-maxrate", rate, "-bufsize", buffer, "-x264-params", gop,
+		    "-bsf:v", "h264_metadata=aud=insert", "-f", "h264",
+		    "pipe:1", (char *) NULL);
+		perror("novnc: cannot run ffmpeg");
+		_exit(127);
+	}
+	close(fds[1]);
+	fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL, 0) | O_NONBLOCK);
+	c->video_pid = pid;
+	c->video_fd = fds[0];
+	c->video_len = 0;
+	c->video_need_key = 0;
+	c->video_w = dpy_x;
+	c->video_h = dpy_y;
+	rfbLog("novnc: video started for %s (%d fps, %d kbit/s)\n",
+	    c->cl->host, c->video_fps, c->video_kbps);
+	return 1;
+}
+
+static void handle_video(rfbClientPtr cl, novnc_client *c, int op) {
+	unsigned char data[5];
+	uint32_t kbps;
+	int fps;
+
+	if (!c->video_announced || op > VIDEO_STOP) {
+		rfbLog("novnc: unexpected video message\n");
+		rfbCloseClient(cl);
+		return;
+	}
+	if (op == VIDEO_STOP) {
+		video_stop(c);
+		return;
+	}
+	if (!read_msg(cl, data, sizeof(data))) {
+		return;
+	}
+	fps = data[0] < 5 ? 5 : (data[0] > 60 ? 60 : data[0]);
+	kbps = get32(data + 1);
+	kbps = kbps < 200 ? 200 : (kbps > 30000 ? 30000 : kbps);
+	/* a new request replaces the old settings */
+	video_stop(c);
+	c->video_fps = fps;
+	c->video_kbps = kbps;
+	if (!video_available() || video_procs() >= VIDEO_MAX_PROCS ||
+	    !video_launch(c)) {
+		send_video_stopped(cl);
+	}
+}
+
+/* index of the start code of the next access unit delimiter, or -1 */
+static long video_find_aud(const unsigned char *b, size_t from, size_t len) {
+	size_t i;
+	for (i = from; i + 4 <= len; i++) {
+		if (b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1 &&
+		    (b[i + 3] & 0x1f) == 9) {
+			return (i > from && b[i - 1] == 0) ? (long) i - 1 :
+			    (long) i;
+		}
+	}
+	return -1;
+}
+
+static int video_is_key(const unsigned char *b, size_t len) {
+	size_t i;
+	for (i = 0; i + 4 <= len; i++) {
+		if (b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1 &&
+		    (b[i + 3] & 0x1f) == 5) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int writable(int sock);
+
+static int video_send_unit(novnc_client *c, const unsigned char *au,
+    size_t len) {
+	unsigned char *msg;
+	int key = video_is_key(au, len), outq = 0, ok;
+
+	if (c->video_need_key && !key) {
+		return 1;
+	}
+#ifdef TIOCOUTQ
+	if (ioctl(c->cl->sock, TIOCOUTQ, &outq) != 0) {
+		outq = 0;
+	}
+#endif
+	/* never wait for a slow client: drop, and resume at a key frame */
+	if (outq > VIDEO_MAX_OUTQ || !writable(c->cl->sock)) {
+		c->video_need_key = 1;
+		return 1;
+	}
+	msg = (unsigned char *) malloc(9 + len);
+	if (msg == NULL) {
+		return 1;
+	}
+	msg[0] = MSG_QEMU;
+	msg[1] = VIDEO_SUBTYPE;
+	put16(msg + 2, VIDEO_FRAME);
+	msg[4] = key;
+	put32(msg + 5, (uint32_t) len);
+	memcpy(msg + 9, au, len);
+	ok = send_msg(c->cl, msg, 9 + len);
+	free(msg);
+	if (ok && key) {
+		c->video_need_key = 0;
+	}
+	return ok;
+}
+
+static void video_pump(novnc_client *c) {
+	int rounds, ended = 0;
+	long s, e;
+	size_t used = 0;
+
+	if (c->video_fd < 0 || c->cl->sock < 0) {
+		return;
+	}
+	/* the picture size changed: start over at the new size */
+	if (c->video_w != dpy_x || c->video_h != dpy_y) {
+		rfbLog("novnc: screen size changed, restarting video\n");
+		video_stop(c);
+		if (!video_launch(c)) {
+			send_video_stopped(c->cl);
+		}
+		return;
+	}
+	for (rounds = 0; rounds < 16; rounds++) {
+		ssize_t n;
+		if (c->video_cap - c->video_len < 65536) {
+			size_t cap = c->video_cap ? c->video_cap * 2 : 262144;
+			unsigned char *grown;
+			if (cap > VIDEO_MAX_BUFFER) {
+				/* far behind or not H.264: start over */
+				c->video_len = 0;
+				c->video_need_key = 1;
+				cap = c->video_cap;
+			}
+			grown = (unsigned char *) realloc(c->video_buf, cap);
+			if (grown == NULL) {
+				break;
+			}
+			c->video_buf = grown;
+			c->video_cap = cap;
+		}
+		n = read(c->video_fd, c->video_buf + c->video_len,
+		    c->video_cap - c->video_len);
+		if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
+			break;
+		}
+		if (n <= 0) {
+			ended = 1;
+			break;
+		}
+		c->video_len += n;
+	}
+	/* an access unit is complete when the next delimiter has arrived */
+	while ((s = video_find_aud(c->video_buf, used, c->video_len)) >= 0 &&
+	    (e = video_find_aud(c->video_buf, s + 4, c->video_len)) >= 0) {
+		if (!video_send_unit(c, c->video_buf + s, e - s)) {
+			return;
+		}
+		used = e;
+	}
+	if (used > 0) {
+		memmove(c->video_buf, c->video_buf + used, c->video_len - used);
+		c->video_len -= used;
+	}
+	if (ended) {
+		rfbLog("novnc: ffmpeg ended\n");
+		video_stop(c);
+		send_video_stopped(c->cl);
+	}
+}
+
 void novnc_cleanup(void) {
 	novnc_client *c;
 	for (c = clients; c != NULL; c = c->next) {
 		mic_stop(c);
 		pads_release(c);
+		video_stop(c);
 	}
 	mic_remove_device();
 }
@@ -835,6 +1169,11 @@ void novnc_audio_pump(void) {
 	for (c = clients; c != NULL; c = next) {
 		int i;
 		next = c->next;
+
+		video_pump(c);
+		if (c->cl->sock < 0) {
+			continue;
+		}
 
 		if (c->restart_at != 0.0 && dnow() >= c->restart_at) {
 			audio_start(c);
@@ -895,6 +1234,7 @@ static novnc_client *new_data(rfbClientPtr cl, void **data) {
 		for (i = 0; i < PAD_MAX; i++) {
 			c->pads[i].fd = -1;
 		}
+		c->video_fd = -1;
 		c->next = clients;
 		clients = c;
 		*data = c;
@@ -933,6 +1273,19 @@ static rfbBool ext_encoding(rfbClientPtr cl, void **data, int encoding) {
 			if (c != NULL) {
 				c->pad_announced = 1;
 				announce_private(cl, ENC_NOVNC_PAD);
+			}
+		}
+		return TRUE;
+	}
+
+	if (encoding == ENC_NOVNC_VIDEO) {
+		c = (novnc_client *) *data;
+		if (novnc_video && !use_threads &&
+		    (c == NULL || !c->video_announced) && video_available()) {
+			c = new_data(cl, data);
+			if (c != NULL) {
+				c->video_announced = 1;
+				announce_private(cl, ENC_NOVNC_VIDEO);
 			}
 		}
 		return TRUE;
@@ -1005,6 +1358,10 @@ static void handle_qemu(rfbClientPtr cl, novnc_client *c) {
 		handle_pad(cl, c, op);
 		return;
 	}
+	if (head[0] == VIDEO_SUBTYPE) {
+		handle_video(cl, c, op);
+		return;
+	}
 	if (head[0] != 1 || op > 2 || !c->audio_announced) {
 		rfbLog("novnc: unsupported QEMU message\n");
 		rfbCloseClient(cl);
@@ -1066,6 +1423,9 @@ static void ext_close(rfbClientPtr cl, void *data) {
 	audio_stop(c);
 	mic_stop(c);
 	pads_release(c);
+	video_stop(c);
+	free(c->video_buf);
+	c->video_buf = NULL;
 	for (p = &clients; *p != NULL; p = &(*p)->next) {
 		if (*p == c) {
 			*p = c->next;
@@ -1076,7 +1436,8 @@ static void ext_close(rfbClientPtr cl, void *data) {
 }
 
 static int encodings[] = {
-	ENC_FENCE, ENC_QEMU_AUDIO, ENC_NOVNC_MIC, ENC_NOVNC_PAD, 0
+	ENC_FENCE, ENC_QEMU_AUDIO, ENC_NOVNC_MIC, ENC_NOVNC_PAD,
+	ENC_NOVNC_VIDEO, 0
 };
 
 static rfbProtocolExtension extension = {
@@ -1207,5 +1568,8 @@ void novnc_init(rfbScreenInfoPtr s) {
 	}
 	if (novnc_gamepad && use_threads) {
 		rfbLog("novnc: -novnc_gamepad is not supported with -threads\n");
+	}
+	if (novnc_video && use_threads) {
+		rfbLog("novnc: -novnc_video is not supported with -threads\n");
 	}
 }
