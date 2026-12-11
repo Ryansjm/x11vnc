@@ -80,6 +80,14 @@ picture no longer matches the X coordinates. With `-novnc_video`, a client
 that views one monitor makes ffmpeg capture only that part.
 Private protocol extension, like the microphone.
 
+## Windows (and later Wayland): novnc-server
+x11vnc is X11 only. `contrib/novnc-server/` is a separate small server in Go that
+speaks the same protocol, so the noVNC fork works with it. Stage 1 has the
+picture, mouse, keyboard, text clipboard, password and monitor switching on
+Windows 10/11. Video, audio, files, cursor shape and Wayland are not there yet.
+The Windows code is compiled and checked but has not been run on Windows. See
+`contrib/novnc-server/README.md`.
+
 ## Clipboard
 Two separate mechanisms:
 
