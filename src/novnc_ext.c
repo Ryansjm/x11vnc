@@ -14,6 +14,12 @@
 
 #include <signal.h>
 #include <sys/wait.h>
+#if HAVE_LIBXRANDR
+#include <X11/extensions/Xrandr.h>
+#endif
+#if HAVE_LIBXINERAMA
+#include <X11/extensions/Xinerama.h>
+#endif
 #include <sys/ioctl.h>
 #ifdef __linux__
 #include <sys/prctl.h>
@@ -27,6 +33,19 @@
 #define ENC_NOVNC_MIC  0x6e564d31
 #define ENC_NOVNC_PAD  0x6e564d32
 #define ENC_NOVNC_VIDEO 0x6e564d33
+#define ENC_NOVNC_MON  0x6e564d34
+
+/*
+ * Monitors: type 255, submessage 80 and a 16 bit operation. Client: ask
+ * for the list (op 0). Server: the list (op 1: count u8, then for each
+ * monitor x, y, width, height as u16 and a 24 byte name padded with
+ * zeros), in the coordinates of the screen picture.
+ */
+#define MON_SUBTYPE    80
+#define MON_LIST_REQ   0
+#define MON_LIST       1
+#define MON_MAX        16
+#define MON_NAME       24
 
 /*
  * Video: type 255, submessage 79 and a 16 bit operation.
@@ -44,6 +63,8 @@
 #define VIDEO_MAX_OUTQ   (256 * 1024)	/* unsent bytes before dropping */
 #define VIDEO_MAX_PROCS  4
 #define VIDEO_ACK        4	/* from the client: bytes received so far */
+/* like start, followed by x, y, width, height (u16): one part of the screen */
+#define VIDEO_START_REGION 5
 
 /*
  * Microphone messages use type 255 with this submessage, followed by a
@@ -124,6 +145,8 @@ typedef struct novnc_client {
 	int pad_announced;
 	pad_state pads[PAD_MAX];
 	int video_announced;
+	int mon_announced;
+	int video_rx, video_ry, video_rw, video_rh;	/* 0 width: all */
 	pid_t video_pid;	/* ffmpeg, 0 if none */
 	int video_fd;		/* its output, -1 if none */
 	unsigned char *video_buf;
@@ -156,6 +179,10 @@ static void put16(unsigned char *p, unsigned int v) {
 static void put32(unsigned char *p, uint32_t v) {
 	put16(p, v >> 16);
 	put16(p + 2, v & 0xffff);
+}
+
+static unsigned int get16(const unsigned char *p) {
+	return ((unsigned int) p[0] << 8) | p[1];
 }
 
 static uint32_t get32(const unsigned char *p) {
@@ -585,6 +612,7 @@ static void handle_mic(rfbClientPtr cl, novnc_client *c, int op) {
 }
 
 /* an empty rectangle of this encoding tells the client what can be used */
+static const char *mon_setup_problem(void);
 static void announce_private(rfbClientPtr cl, int encoding);
 /* (the microphone one, kept under its old name) */
 static void announce_private(rfbClientPtr cl, int encoding) {
@@ -932,7 +960,18 @@ static int video_launch(novnc_client *c) {
 	int fds[2], keyint;
 	pid_t pid;
 	char fps[16], rate[32], buffer[32], gop[64], display[256], filter[128];
+	char size[32];
+	int rx = 0, ry = 0, rw = dpy_x, rh = dpy_y;
 
+	/* one part of the screen, if it is inside it */
+	if (c->video_rw > 0 && c->video_rh > 0 && c->video_rx >= 0 &&
+	    c->video_ry >= 0 && c->video_rx + c->video_rw <= dpy_x &&
+	    c->video_ry + c->video_rh <= dpy_y) {
+		rx = c->video_rx;
+		ry = c->video_ry;
+		rw = c->video_rw;
+		rh = c->video_rh;
+	}
 	snprintf(fps, sizeof(fps), "%d", c->video_fps);
 	snprintf(rate, sizeof(rate), "%dk", c->video_kbps);
 	snprintf(buffer, sizeof(buffer), "%dk", c->video_kbps / 2);
@@ -940,7 +979,9 @@ static int video_launch(novnc_client *c) {
 	keyint = c->video_fps * 2;
 	snprintf(gop, sizeof(gop),
 	    "keyint=%d:min-keyint=%d:repeat-headers=1", keyint, keyint);
-	snprintf(display, sizeof(display), "%s+0,0", DisplayString(dpy));
+	snprintf(display, sizeof(display), "%s+%d,%d", DisplayString(dpy),
+	    rx, ry);
+	snprintf(size, sizeof(size), "%dx%d", rw, rh);
 	/* yuv420p needs even sizes */
 	snprintf(filter, sizeof(filter),
 	    "crop=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p");
@@ -970,7 +1011,7 @@ static int video_launch(novnc_client *c) {
 		}
 		execlp("ffmpeg", "ffmpeg", "-nostdin", "-hide_banner",
 		    "-loglevel", "error", "-f", "x11grab", "-framerate", fps,
-		    "-draw_mouse", "0", "-i", display, "-an", "-vf", filter,
+		    "-draw_mouse", "0", "-video_size", size, "-i", display, "-an", "-vf", filter,
 		    "-c:v", "libx264", "-preset", "ultrafast", "-tune",
 		    "zerolatency", "-profile:v", "high", "-b:v", rate,
 		    "-maxrate", rate, "-bufsize", buffer, "-x264-params", gop,
@@ -993,11 +1034,12 @@ static int video_launch(novnc_client *c) {
 }
 
 static void handle_video(rfbClientPtr cl, novnc_client *c, int op) {
-	unsigned char data[5];
+	unsigned char data[13];
+	unsigned int rx = 0, ry = 0, rw = 0, rh = 0;
 	uint32_t kbps;
 	int fps;
 
-	if (!c->video_announced || op > VIDEO_ACK) {
+	if (!c->video_announced || op > VIDEO_START_REGION) {
 		rfbLog("novnc: unexpected video message\n");
 		rfbCloseClient(cl);
 		return;
@@ -1030,8 +1072,17 @@ static void handle_video(rfbClientPtr cl, novnc_client *c, int op) {
 		}
 		return;
 	}
-	if (!read_msg(cl, data, sizeof(data))) {
+	if (!read_msg(cl, data, op == VIDEO_START_REGION ? 13 : 5)) {
 		return;
+	}
+	if (op == VIDEO_START_REGION) {
+		rx = get16(data + 5);
+		ry = get16(data + 7);
+		rw = get16(data + 9) & ~1u;
+		rh = get16(data + 11) & ~1u;
+		if (rw < 16 || rh < 16) {
+			rw = rh = 0;
+		}
 	}
 	fps = data[0] < 5 ? 5 : (data[0] > 60 ? 60 : data[0]);
 	kbps = get32(data + 1);
@@ -1040,6 +1091,10 @@ static void handle_video(rfbClientPtr cl, novnc_client *c, int op) {
 	video_stop(c);
 	c->video_fps = fps;
 	c->video_kbps = kbps;
+	c->video_rx = rx;
+	c->video_ry = ry;
+	c->video_rw = rw;
+	c->video_rh = rh;
 	c->video_sent = c->video_acked = 0;
 	c->video_acks = 0;
 	c->video_gp_t = 0.0;
@@ -1378,6 +1433,19 @@ static rfbBool ext_encoding(rfbClientPtr cl, void **data, int encoding) {
 		return TRUE;
 	}
 
+	if (encoding == ENC_NOVNC_MON) {
+		c = (novnc_client *) *data;
+		if (!use_threads && mon_setup_problem() == NULL &&
+		    (c == NULL || !c->mon_announced)) {
+			c = new_data(cl, data);
+			if (c != NULL) {
+				c->mon_announced = 1;
+				announce_private(cl, ENC_NOVNC_MON);
+			}
+		}
+		return TRUE;
+	}
+
 	if (encoding == ENC_NOVNC_VIDEO) {
 		c = (novnc_client *) *data;
 		if (novnc_video && !use_threads &&
@@ -1442,6 +1510,116 @@ static void handle_fence(rfbClientPtr cl) {
 	}
 }
 
+static const char *mon_setup_problem(void) {
+	if (scaling || subwin || clip_str) {
+		return "the screen is scaled, clipped or a window";
+	}
+	return NULL;
+}
+
+/* the monitors, in the coordinates of the screen picture */
+static int mon_get(int rect[MON_MAX][4], char name[MON_MAX][MON_NAME]) {
+	int n = 0, i;
+
+#if HAVE_LIBXRANDR && defined(RANDR_MAJOR) && (RANDR_MAJOR > 1 || (RANDR_MAJOR == 1 && RANDR_MINOR >= 5))
+	{
+		int count = 0;
+		XRRMonitorInfo *mi = XRRGetMonitors(dpy, rootwin, True, &count);
+		for (i = 0; mi != NULL && i < count && n < MON_MAX; i++) {
+			char *an;
+			if (mi[i].width <= 0 || mi[i].height <= 0 || mi[i].x < 0 ||
+			    mi[i].y < 0 || mi[i].x + mi[i].width > dpy_x ||
+			    mi[i].y + mi[i].height > dpy_y) {
+				continue;
+			}
+			/* the monitor that stands for the whole screen when there
+			 * are no others is not one of several */
+			if (count > 1 && mi[i].x == 0 && mi[i].y == 0 &&
+			    mi[i].width == dpy_x && mi[i].height == dpy_y) {
+				continue;
+			}
+			rect[n][0] = mi[i].x;
+			rect[n][1] = mi[i].y;
+			rect[n][2] = mi[i].width;
+			rect[n][3] = mi[i].height;
+			memset(name[n], 0, MON_NAME);
+			an = mi[i].name != None ? XGetAtomName(dpy, mi[i].name) : NULL;
+			if (an != NULL) {
+				strncpy(name[n], an, MON_NAME - 1);
+				XFree(an);
+			}
+			n++;
+		}
+		if (mi != NULL) {
+			XRRFreeMonitors(mi);
+		}
+	}
+#endif
+#if HAVE_LIBXINERAMA
+	if (n < 2) {
+		int count = 0, ev, er;
+		if (XineramaQueryExtension(dpy, &ev, &er) && XineramaIsActive(dpy)) {
+			XineramaScreenInfo *xi = XineramaQueryScreens(dpy, &count);
+			int xrect[MON_MAX][4], m = 0;
+			char xname[MON_MAX][MON_NAME];
+			for (i = 0; xi != NULL && i < count && m < MON_MAX; i++) {
+				if (xi[i].x_org < 0 || xi[i].y_org < 0 ||
+				    xi[i].x_org + xi[i].width > dpy_x ||
+				    xi[i].y_org + xi[i].height > dpy_y) {
+					continue;
+				}
+				xrect[m][0] = xi[i].x_org;
+				xrect[m][1] = xi[i].y_org;
+				xrect[m][2] = xi[i].width;
+				xrect[m][3] = xi[i].height;
+				memset(xname[m], 0, MON_NAME);
+				snprintf(xname[m], MON_NAME, "Monitor %d", m + 1);
+				m++;
+			}
+			if (xi != NULL) {
+				XFree(xi);
+			}
+			if (m >= 2) {
+				memcpy(rect, xrect, sizeof(xrect));
+				memcpy(name, xname, sizeof(xname));
+				n = m;
+			}
+		}
+	}
+#endif
+	return n;
+}
+
+static void send_monitors(rfbClientPtr cl) {
+	int rect[MON_MAX][4], n, i;
+	char name[MON_MAX][MON_NAME];
+	unsigned char msg[5 + MON_MAX * (8 + MON_NAME)];
+
+	n = mon_get(rect, name);
+	msg[0] = MSG_QEMU;
+	msg[1] = MON_SUBTYPE;
+	put16(msg + 2, MON_LIST);
+	msg[4] = n;
+	for (i = 0; i < n; i++) {
+		unsigned char *p = msg + 5 + i * (8 + MON_NAME);
+		put16(p, rect[i][0]);
+		put16(p + 2, rect[i][1]);
+		put16(p + 4, rect[i][2]);
+		put16(p + 6, rect[i][3]);
+		memcpy(p + 8, name[i], MON_NAME);
+	}
+	send_msg(cl, msg, 5 + n * (8 + MON_NAME));
+}
+
+static void handle_mon(rfbClientPtr cl, novnc_client *c, int op) {
+	if (!c->mon_announced || op != MON_LIST_REQ) {
+		rfbLog("novnc: unexpected monitor message\n");
+		rfbCloseClient(cl);
+		return;
+	}
+	send_monitors(cl);
+}
+
 static void handle_qemu(rfbClientPtr cl, novnc_client *c) {
 	unsigned char head[3], fmt[6];
 	int op;
@@ -1460,6 +1638,10 @@ static void handle_qemu(rfbClientPtr cl, novnc_client *c) {
 	}
 	if (head[0] == VIDEO_SUBTYPE) {
 		handle_video(cl, c, op);
+		return;
+	}
+	if (head[0] == MON_SUBTYPE) {
+		handle_mon(cl, c, op);
 		return;
 	}
 	if (head[0] != 1 || op > 2 || !c->audio_announced) {
@@ -1537,7 +1719,7 @@ static void ext_close(rfbClientPtr cl, void *data) {
 
 static int encodings[] = {
 	ENC_FENCE, ENC_QEMU_AUDIO, ENC_NOVNC_MIC, ENC_NOVNC_PAD,
-	ENC_NOVNC_VIDEO, 0
+	ENC_NOVNC_VIDEO, ENC_NOVNC_MON, 0
 };
 
 static rfbProtocolExtension extension = {

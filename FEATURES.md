@@ -72,6 +72,14 @@ decodes with WebCodecs.
   send these reports still work, without this protection.
 * Private protocol extension, like the microphone.
 
+## Monitors
+No flag needed. x11vnc tells noVNC where each monitor is (RandR 1.5
+monitors, or Xinerama heads if there are none), and noVNC can show just one
+of them. Not offered with `-scale`, `-clip`, `-id` or `-sid`, where the screen
+picture no longer matches the X coordinates. With `-novnc_video`, a client
+that views one monitor makes ffmpeg capture only that part.
+Private protocol extension, like the microphone.
+
 ## Clipboard
 Two separate mechanisms:
 
@@ -96,6 +104,14 @@ Fence support (lag in noVNC's statistics overlay), Dockerfile and
 docker-compose.yml, systemd user units in `contrib/systemd/`.
 
 ## Tested
+Monitors: a virtual display with two RandR monitors (one 1920x768, one
+1024x768 side by side, made with a small helper because Xvfb does not keep
+monitors made by `xrandr --setmonitor`), noVNC in Chromium: switching shows the
+right colours and size, only the chosen rectangle is requested, the mouse
+lands at the right place, local scaling fits, and video captures only that
+monitor. Not tested: real multi-monitor hardware or Xinerama with real
+offsets (Xvfb's Xinerama heads all sit at 0,0), or other browsers.
+
 Slow links were simulated with a rate-limiting proxy that buffers without
 limit: before the flow control, a 4 Mbit/s stream over 2 Mbit/s fell 15 MB
 (about a minute) behind in 60 seconds; afterwards the backlog stayed under
