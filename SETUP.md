@@ -168,6 +168,10 @@ x11vnc is an X11 program. In a Wayland session it can at most see XWayland
 windows, not your whole desktop, and these changes do not alter that. Options:
 
 * Log in to an "Xorg" / "X11" session, if your distribution still has one.
+* On wlroots compositors (sway, Hyprland, river ...) you can use the Go
+  server in `contrib/novnc-server` (`-backend wayland`): picture, mouse,
+  keyboard, clipboard and monitor switching work with the noVNC fork.
+  GNOME and KDE are not supported by it yet.
 * Use a Wayland VNC server instead: for example `wayvnc` on wlroots
   compositors such as Sway, or your desktop's own remote desktop service.
   noVNC can connect to VNC servers, but the audio here is x11vnc (or QEMU)

@@ -2,8 +2,8 @@
 
 A small VNC server written in Go for systems that x11vnc does not run on. It
 is meant to go with the noVNC fork (branch `audio-files-clipboard`): the
-browser side already knows how to talk to it. **Stage 1** is a working core
-plus a Windows 10/11 backend. Wayland comes next (see the end).
+browser side already knows how to talk to it. It has a Windows 10/11 backend
+and a Wayland backend for wlroots compositors (see "Wayland" below).
 
 It needs nothing but the Go compiler (1.22 or newer), and only the standard
 library is used.
@@ -89,7 +89,35 @@ the server does not offer.
     capture.go         one capture shared by all clients
     backend.go         what a system has to provide
     backend_windows.go Windows: GDI capture, SendInput, clipboard, monitors
+    backend_wayland_linux.go  Wayland (wlroots): screencopy, virtual input, wl-clipboard
+    wl.go              minimal Wayland wire-protocol client (no cgo, no libraries)
     backend_fake.go    test picture (any system)
 
-A backend for Wayland (PipeWire screen capture through the desktop portal,
-input through libei or uinput) would be one more file implementing `Backend`.
+## Wayland
+
+Run it inside the Wayland session (`WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR` set):
+
+    novnc-server -backend wayland -listen 127.0.0.1:5900 -password-file pw.txt
+
+It talks to the compositor directly and needs these protocols, which sway,
+Hyprland, river, labwc, Wayfire, niri and other wlroots-based compositors have:
+`wlr-screencopy` (picture), `zwlr_virtual_pointer` (mouse),
+`zwp_virtual_keyboard` (keyboard), plus optional `xdg-output` (monitor layout).
+The text clipboard needs `wl-clipboard` (`wl-copy`, `wl-paste`) installed.
+Every monitor is captured and placed side by side as the compositor lays them
+out, so the monitor switcher works and monitors that are plugged in or removed
+show up while connected.
+
+**Does not work:** GNOME (Mutter) and KDE (KWin) do not offer these protocols;
+they need the xdg-desktop-portal route (ScreenCast + RemoteDesktop with
+PipeWire), which is not written yet. Fractional or mixed scaling is only
+approximated (outputs are placed by the largest scale). The server refuses at
+start-up with a clear message when a protocol is missing.
+
+**Tested:** sway 1.9 headless with two outputs (1280x720 and 800x600) and a
+Chromium noVNC client plus a raw RFB client: picture of both outputs, monitor
+list and views, pointer position on each output (exact), left/middle/right/side
+buttons, wheel, typed text, Shift/Ctrl, accented, Greek and euro characters
+(checked with `wev`), clipboard both ways (UTF-8), output hot-plug and unplug.
+**Not tested:** Hyprland, river and other compositors, a real GPU/monitor,
+scaled outputs, key repeat under load.
