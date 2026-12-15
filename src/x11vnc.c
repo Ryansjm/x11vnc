@@ -3341,6 +3341,13 @@ int main(int argc, char* argv[]) {
 			novnc_video = 1;
 			continue;
 		}
+		if (!strcmp(arg, "-novnc_vmonitor")) {
+			novnc_vmonitor = 1;
+			if (!got_noxrandr) {
+				xrandr = 1;
+			}
+			continue;
+		}
 		if (!strcmp(arg, "-novnc_gamepad")) {
 			novnc_gamepad = 1;
 			continue;

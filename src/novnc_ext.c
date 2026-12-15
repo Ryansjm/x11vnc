@@ -11,6 +11,7 @@
 #include "xevents.h"
 #include "unixpw.h"
 #include "novnc_ext.h"
+#include "cleanup.h"
 
 #include <signal.h>
 #include <sys/wait.h>
@@ -44,6 +45,10 @@
 #define MON_SUBTYPE    80
 #define MON_LIST_REQ   0
 #define MON_LIST       1
+#define MON_VIRT_STATUS 4	/* server to client */
+#define MON_VIRT_QUERY  4	/* client to server */
+#define MON_VIRT_SET    5
+#define MON_VIRT_REMOVE 6
 #define MON_MAX        16
 #define MON_NAME       24
 
@@ -118,6 +123,7 @@ int novnc_clipboard = 0;
 int novnc_mic = 0;
 int novnc_gamepad = 0;
 int novnc_video = 0;
+int novnc_vmonitor = 0;
 
 /* PulseAudio modules that we loaded, or -1 */
 static long mic_sink_module = -1;
@@ -613,6 +619,8 @@ static void handle_mic(rfbClientPtr cl, novnc_client *c, int op) {
 
 /* an empty rectangle of this encoding tells the client what can be used */
 static const char *mon_setup_problem(void);
+static void vmon_remove(void);
+static void vmon_poll(void);
 static void announce_private(rfbClientPtr cl, int encoding);
 /* (the microphone one, kept under its old name) */
 static void announce_private(rfbClientPtr cl, int encoding) {
@@ -1302,6 +1310,7 @@ void novnc_cleanup(void) {
 		video_stop(c);
 	}
 	mic_remove_device();
+	vmon_remove();
 }
 
 static int writable(int sock) {
@@ -1320,6 +1329,7 @@ void novnc_audio_pump(void) {
 	novnc_client *c, *next;
 
 	start_file_helper();
+	vmon_poll();
 
 	for (c = clients; c != NULL; c = next) {
 		int i;
@@ -1611,13 +1621,422 @@ static void send_monitors(rfbClientPtr cl) {
 	send_msg(cl, msg, 5 + n * (8 + MON_NAME));
 }
 
+/*
+ * A virtual monitor on the right of the real ones, for a noVNC window that is
+ * used as one more screen. First choice is a real RandR output that nothing
+ * is plugged into (an Intel/AMD "VIRTUAL1" output, or an unused connector)
+ * with a mode of the right size; otherwise the X screen is made larger and a
+ * RandR 1.5 monitor marks the new area (windows can be put there, but the
+ * desktop environment may not treat it as a screen).
+ */
+#if HAVE_LIBXRANDR && defined(RANDR_MAJOR) && (RANDR_MAJOR > 1 || (RANDR_MAJOR == 1 && RANDR_MINOR >= 5))
+#define VMON_OK 1
+#else
+#define VMON_OK 0
+#endif
+
+#define VMON_MIN 320
+#define VMON_MAX 7680
+
+#if VMON_OK
+static struct {
+	int active;
+	novnc_client *owner;
+	int x, y, w, h;
+	int orig_h;
+	int fb_h;		/* height of the screen with the monitor */
+	int strategy;		/* 1: real output, 2: monitor only */
+	RROutput out;
+	RRCrtc crtc;
+	RRMode mode;
+	Atom mon;
+	int reply_pending;	/* answer when the screen picture has grown */
+	double reply_deadline;
+	char text[96];
+} vmon;
+#endif
+
+static int vmon_supported(void) {
+#if VMON_OK
+	int maj = 0, min = 0;
+	if (!novnc_vmonitor || !xrandr || use_threads || mon_setup_problem() != NULL ||
+	    dpy == NULL) {
+		return 0;
+	}
+	return XRRQueryVersion(dpy, &maj, &min) && (maj > 1 || (maj == 1 && min >= 5));
+#else
+	return 0;
+#endif
+}
+
+static void send_vmon_status(rfbClientPtr cl, novnc_client *c, int error, const char *text) {
+	unsigned char msg[4 + 1 + 8 + 1 + 100];
+	int flags = 0, tl;
+	int x = 0, y = 0, w = 0, h = 0;
+
+	if (vmon_supported()) {
+		flags |= 1;
+	}
+#if VMON_OK
+	if (vmon.active) {
+		if (vmon.owner == c) {
+			flags |= 2;
+			x = vmon.x;
+			y = vmon.y;
+			w = vmon.w;
+			h = vmon.h;
+		} else {
+			flags |= 4;
+		}
+	}
+#endif
+	if (error) {
+		flags |= 8;
+	}
+	tl = text != NULL ? (int) strlen(text) : 0;
+	if (tl > 99) {
+		tl = 99;
+	}
+	msg[0] = MSG_QEMU;
+	msg[1] = MON_SUBTYPE;
+	put16(msg + 2, MON_VIRT_STATUS);
+	msg[4] = flags;
+	put16(msg + 5, x);
+	put16(msg + 7, y);
+	put16(msg + 9, w);
+	put16(msg + 11, h);
+	msg[13] = tl;
+	if (tl > 0) {
+		memcpy(msg + 14, text, tl);
+	}
+	send_msg(cl, msg, 14 + tl);
+}
+
+#if VMON_OK
+static int vx_trap_old_set;
+static XErrorHandler vx_old;
+
+static void vx_begin(void) {
+	XSync(dpy, False);
+	trapped_xerror = 0;
+	vx_old = XSetErrorHandler(trap_xerror);
+	vx_trap_old_set = 1;
+}
+
+static int vx_end(void) {
+	int bad;
+	XSync(dpy, False);
+	bad = trapped_xerror;
+	trapped_xerror = 0;
+	if (vx_trap_old_set) {
+		XSetErrorHandler(vx_old);
+		vx_trap_old_set = 0;
+	}
+	return bad;
+}
+
+static void vmon_set_size(int w, int h, int ref_w, int ref_h) {
+	int s = DefaultScreen(dpy);
+	int mmw = DisplayWidthMM(dpy, s), mmh = DisplayHeightMM(dpy, s);
+	int cw = DisplayWidth(dpy, s), ch = DisplayHeight(dpy, s);
+	/* keep the pixel density of the screen as it was */
+	if (cw <= 0) cw = ref_w;
+	if (ch <= 0) ch = ref_h;
+	XRRSetScreenSize(dpy, rootwin, w, h, mmw * w / (cw > 0 ? cw : w),
+	    mmh * h / (ch > 0 ? ch : h));
+}
+
+static void root_size(int *w, int *h) {
+	Window r;
+	int x, y;
+	unsigned int ww, hh, bw, d;
+	*w = dpy_x;
+	*h = dpy_y;
+	if (XGetGeometry(dpy, rootwin, &r, &x, &y, &ww, &hh, &bw, &d)) {
+		*w = ww;
+		*h = hh;
+	}
+}
+
+/* a free output to use, and a crtc for it; 0 if none */
+static int vmon_find_output(XRRScreenResources *res, RROutput *out, RRCrtc *crtc) {
+	int pass, i, j;
+	for (pass = 0; pass < 2; pass++) {
+		for (i = 0; i < res->noutput; i++) {
+			XRROutputInfo *oi = XRRGetOutputInfo(dpy, res, res->outputs[i]);
+			int virt, ok = 0;
+			if (oi == NULL) {
+				continue;
+			}
+			virt = oi->name != NULL && (strncmp(oi->name, "VIRTUAL", 7) == 0 || strncmp(oi->name, "DUMMY", 5) == 0);
+			if (oi->crtc == 0 && ((pass == 0 && virt) ||
+			    (pass == 1 && !virt && oi->connection != RR_Connected))) {
+				for (j = 0; j < oi->ncrtc && !ok; j++) {
+					XRRCrtcInfo *ci = XRRGetCrtcInfo(dpy, res, oi->crtcs[j]);
+					if (ci != NULL) {
+						if (ci->noutput == 0) {
+							*out = res->outputs[i];
+							*crtc = oi->crtcs[j];
+							ok = 1;
+						}
+						XRRFreeCrtcInfo(ci);
+					}
+				}
+			}
+			XRRFreeOutputInfo(oi);
+			if (ok) {
+				return 1;
+			}
+		}
+	}
+	return 0;
+}
+
+static int vmon_try_output(XRRScreenResources *res, int curw, int curh, int w, int h) {
+	RROutput out;
+	RRCrtc crtc;
+	XRRModeInfo mi;
+	char name[48];
+	RRMode mode = 0;
+	int neww = curw + w, newh = curh > h ? curh : h, i, bad;
+	Status st;
+
+	if (!vmon_find_output(res, &out, &crtc)) {
+		return 0;
+	}
+	snprintf(name, sizeof(name), "novnc-%dx%d", w, h);
+	memset(&mi, 0, sizeof(mi));
+	mi.width = w;
+	mi.height = h;
+	mi.hSyncStart = w + 48;
+	mi.hSyncEnd = w + 80;
+	mi.hTotal = w + 160;
+	mi.vSyncStart = h + 3;
+	mi.vSyncEnd = h + 8;
+	mi.vTotal = h + 40;
+	mi.dotClock = (unsigned long) mi.hTotal * mi.vTotal * 60;
+	mi.name = name;
+	mi.nameLength = strlen(name);
+
+	vx_begin();
+	mode = XRRCreateMode(dpy, rootwin, &mi);
+	if (vx_end() || mode == 0) {
+		mode = 0;
+		for (i = 0; i < res->nmode; i++) {	/* left from before */
+			if (strcmp(res->modes[i].name, name) == 0) {
+				mode = res->modes[i].id;
+			}
+		}
+		if (mode == 0) {
+			return 0;
+		}
+	}
+	vx_begin();
+	XRRAddOutputMode(dpy, out, mode);
+	if (vx_end()) {
+		XRRDestroyMode(dpy, mode);
+		XSync(dpy, False);
+		return 0;
+	}
+	vx_begin();
+	vmon_set_size(neww, newh, curw, curh);
+	bad = vx_end();
+	if (!bad) {
+		vx_begin();
+		st = XRRSetCrtcConfig(dpy, res, crtc, CurrentTime, curw, 0, mode,
+		    RR_Rotate_0, &out, 1);
+		bad = vx_end() || st != RRSetConfigSuccess;
+	}
+	if (bad) {
+		vx_begin();
+		vmon_set_size(curw, curh, curw, curh);
+		XRRDeleteOutputMode(dpy, out, mode);
+		XRRDestroyMode(dpy, mode);
+		vx_end();
+		return 0;
+	}
+	vmon.strategy = 1;
+	vmon.out = out;
+	vmon.crtc = crtc;
+	vmon.mode = mode;
+	return 1;
+}
+
+static int vmon_try_monitor(int curw, int curh, int w, int h) {
+	XRRMonitorInfo *mi;
+	int neww = curw + w, newh = curh > h ? curh : h, bad;
+
+	vx_begin();
+	vmon_set_size(neww, newh, curw, curh);
+	bad = vx_end();
+	if (bad) {
+		return 0;
+	}
+	mi = XRRAllocateMonitor(dpy, 0);
+	if (mi == NULL) {
+		return 0;
+	}
+	vmon.mon = XInternAtom(dpy, "noVNC", False);
+	mi->name = vmon.mon;
+	mi->primary = False;
+	mi->automatic = False;
+	mi->x = curw;
+	mi->y = 0;
+	mi->width = w;
+	mi->height = h;
+	mi->mwidth = w * 264 / 1000;	/* about 96 dpi */
+	mi->mheight = h * 264 / 1000;
+	vx_begin();
+	XRRSetMonitor(dpy, rootwin, mi);
+	bad = vx_end();
+	XRRFreeMonitors(mi);
+	if (bad) {
+		vx_begin();
+		vmon_set_size(curw, curh, curw, curh);
+		vx_end();
+		return 0;
+	}
+	vmon.strategy = 2;
+	return 1;
+}
+
+static void vmon_remove(void) {
+	if (!vmon.active) {
+		return;
+	}
+	vx_begin();
+	if (vmon.strategy == 1) {
+		XRRScreenResources *res = XRRGetScreenResourcesCurrent(dpy, rootwin);
+		if (res != NULL) {
+			XRRSetCrtcConfig(dpy, res, vmon.crtc, CurrentTime, 0, 0, None,
+			    RR_Rotate_0, NULL, 0);
+			XRRFreeScreenResources(res);
+		}
+		XRRDeleteOutputMode(dpy, vmon.out, vmon.mode);
+		XRRDestroyMode(dpy, vmon.mode);
+	} else {
+		XRRDeleteMonitor(dpy, rootwin, vmon.mon);
+	}
+	vx_end();
+	vx_begin();
+	vmon_set_size(vmon.x, vmon.orig_h, vmon.x, vmon.orig_h);
+	vx_end();
+	rfbLog("novnc: virtual monitor removed\n");
+	memset(&vmon, 0, sizeof(vmon));
+}
+
+/* returns an error text, or NULL when it worked */
+static const char *vmon_create(novnc_client *c, int w, int h) {
+	XRRScreenResources *res;
+	int minw, minh, maxw, maxh, curw, curh, ok;
+
+	if (vmon.active && vmon.owner != c) {
+		return "another viewer is already using a virtual monitor";
+	}
+	vmon_remove();
+	if (w < VMON_MIN) w = VMON_MIN;
+	if (h < VMON_MIN) h = VMON_MIN;
+	if (w > VMON_MAX || h > VMON_MAX) {
+		return "that size is too large";
+	}
+	w &= ~1;
+	h &= ~1;
+	root_size(&curw, &curh);
+	if (!XRRGetScreenSizeRange(dpy, rootwin, &minw, &minh, &maxw, &maxh)) {
+		return "cannot read the screen size limits";
+	}
+	if (curw + w > maxw || (curh > h ? curh : h) > maxh) {
+		static char buf[96];
+		snprintf(buf, sizeof(buf), "the X server only allows screens up to %dx%d", maxw, maxh);
+		return buf;
+	}
+	res = XRRGetScreenResourcesCurrent(dpy, rootwin);
+	if (res == NULL) {
+		return "cannot read the screen configuration";
+	}
+	vmon.orig_h = curh;
+	vmon.x = curw;
+	vmon.y = 0;
+	vmon.w = w;
+	vmon.h = h;
+	/* X11VNC_VMON_MONITOR_ONLY: skip real outputs (for testing) */
+	ok = getenv("X11VNC_VMON_MONITOR_ONLY") ? 0 : vmon_try_output(res, curw, curh, w, h);
+	XRRFreeScreenResources(res);
+	if (ok) {
+		snprintf(vmon.text, sizeof(vmon.text), "real screen (RandR output)");
+	} else if (vmon_try_monitor(curw, curh, w, h)) {
+		snprintf(vmon.text, sizeof(vmon.text), "area only (no free output): move windows there yourself");
+	} else {
+		memset(&vmon, 0, sizeof(vmon));
+		return "the X server refused to change the screen size";
+	}
+	vmon.fb_h = curh > h ? curh : h;
+	vmon.active = 1;
+	vmon.owner = c;
+	vmon.reply_pending = 1;
+	vmon.reply_deadline = dnow() + 5.0;
+	rfbLog("novnc: virtual monitor %dx%d at %d,%d (%s)\n", w, h, vmon.x, vmon.y,
+	    vmon.strategy == 1 ? "output" : "monitor only");
+	return NULL;
+}
+
+static void vmon_poll(void) {
+	if (vmon.active && vmon.reply_pending) {
+		if ((dpy_x == vmon.x + vmon.w && dpy_y == vmon.fb_h) || dnow() > vmon.reply_deadline) {
+			vmon.reply_pending = 0;
+			if (vmon.owner != NULL && vmon.owner->cl->sock >= 0) {
+				send_vmon_status(vmon.owner->cl, vmon.owner, 0, vmon.text);
+			}
+		}
+	}
+}
+#else
+static void vmon_remove(void) {}
+static void vmon_poll(void) {}
+#endif
+
 static void handle_mon(rfbClientPtr cl, novnc_client *c, int op) {
-	if (!c->mon_announced || op != MON_LIST_REQ) {
+	unsigned char b[4];
+
+	if (!c->mon_announced) {
 		rfbLog("novnc: unexpected monitor message\n");
 		rfbCloseClient(cl);
 		return;
 	}
-	send_monitors(cl);
+	if (op == MON_LIST_REQ) {
+		send_monitors(cl);
+	} else if (op == MON_VIRT_QUERY) {
+		send_vmon_status(cl, c, 0, NULL);
+	} else if (op == MON_VIRT_SET) {
+		if (!read_msg(cl, b, sizeof(b))) {
+			return;
+		}
+#if VMON_OK
+		if (!vmon_supported()) {
+			send_vmon_status(cl, c, 1, "the server was not started with -novnc_vmonitor");
+		} else if (view_only || cl->viewOnly) {
+			send_vmon_status(cl, c, 1, "view only");
+		} else {
+			const char *err = vmon_create(c, (b[0] << 8) | b[1], (b[2] << 8) | b[3]);
+			if (err != NULL) {
+				send_vmon_status(cl, c, 1, err);
+			}
+			/* on success the answer follows when the picture has grown */
+		}
+#else
+		send_vmon_status(cl, c, 1, "RandR 1.5 is not available");
+#endif
+	} else if (op == MON_VIRT_REMOVE) {
+#if VMON_OK
+		if (vmon.active && vmon.owner == c) {
+			vmon_remove();
+		}
+#endif
+		send_vmon_status(cl, c, 0, NULL);
+	} else {
+		rfbLog("novnc: unexpected monitor message\n");
+		rfbCloseClient(cl);
+	}
 }
 
 static void handle_qemu(rfbClientPtr cl, novnc_client *c) {
@@ -1706,6 +2125,11 @@ static void ext_close(rfbClientPtr cl, void *data) {
 	mic_stop(c);
 	pads_release(c);
 	video_stop(c);
+#if VMON_OK
+	if (vmon.active && vmon.owner == c) {
+		vmon_remove();
+	}
+#endif
 	free(c->video_buf);
 	c->video_buf = NULL;
 	for (p = &clients; *p != NULL; p = &(*p)->next) {

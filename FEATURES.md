@@ -80,6 +80,24 @@ picture no longer matches the X coordinates. With `-novnc_video`, a client
 that views one monitor makes ffmpeg capture only that part.
 Private protocol extension, like the microphone.
 
+### This window as a monitor (`-novnc_vmonitor`)
+With `-novnc_vmonitor` the Monitors panel in noVNC gets "Use this window as a
+monitor": **Match window** (the size of the noVNC area of the page, followed
+when the window is resized) or a size from a list. x11vnc adds a virtual
+monitor to the right of the real ones and noVNC shows just that monitor; move
+windows onto it like onto any other screen. It is removed when that viewer
+leaves or presses Remove; only one viewer at a time can have it.
+
+It first looks for a RandR output with nothing plugged in (`VIRTUALn` on Intel,
+`DUMMYn` on the dummy driver, otherwise a disconnected connector) and gives it a
+mode of the right size, so the desktop treats it as a real screen. If there is
+none (e.g. proprietary NVIDIA) the X screen is only made larger and a RandR 1.5
+monitor named "noVNC" marks the new area: windows can be put there, but the
+desktop environment may not use it as a screen. noVNC tells you which one you
+got. It turns on `-xrandr`, so x11vnc follows the screen size; it is not
+available with `-threads`, scaling or clipping, and needs RandR 1.5 and a
+server that allows a screen that large.
+
 ## Windows and Wayland: novnc-server
 x11vnc is X11 only. `contrib/novnc-server/` is a separate small server in Go that
 speaks the same protocol, so the noVNC fork works with it. It has the picture,
@@ -119,7 +137,12 @@ Monitors: a virtual display with two RandR monitors (one 1920x768, one
 monitors made by `xrandr --setmonitor`), noVNC in Chromium: switching shows the
 right colours and size, only the chosen rectangle is requested, the mouse
 lands at the right place, local scaling fits, and video captures only that
-monitor. Not tested: real multi-monitor hardware or Xinerama with real
+monitor. Virtual monitor (`-novnc_vmonitor`), tested on Xorg with the dummy driver (real
+output path, spare outputs DUMMY1..) and with the monitor-only path forced: create, resize,
+remove, cleanup when the viewer disconnects, a second viewer refused, and noVNC in
+Chromium (Match window, preset size, Remove, a window on the new monitor visible).
+Not tested: real GPU drivers (Intel VIRTUAL1, NVIDIA, AMD), a desktop environment
+reacting to the new screen, real multi-monitor hardware or Xinerama with real
 offsets (Xvfb's Xinerama heads all sit at 0,0), or other browsers.
 
 Slow links were simulated with a rate-limiting proxy that buffers without
