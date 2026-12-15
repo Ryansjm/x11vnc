@@ -3,15 +3,11 @@
 package main
 
 import (
-	"bufio"
-	"context"
 	"errors"
 	"fmt"
 	"math"
-	"os/exec"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -73,13 +69,10 @@ type wlBackend struct {
 	keymap  *shmFile
 	static  int // keycodes below this are fixed
 
-	// clipboard
-	cmu      sync.Mutex
-	cseq     atomic.Uint64
-	cread    uint64
-	ctext    string
-	haveClip bool
+	wlClipboard
 }
+
+var errNoScreencopy = errors.New("this compositor does not offer wlr-screencopy (GNOME and KDE: use -backend portal)")
 
 func newWaylandBackend() (*wlBackend, error) {
 	c, err := wlConnect()
@@ -97,7 +90,7 @@ func newWaylandBackend() (*wlBackend, error) {
 		return nil, errors.New("the compositor has no wl_shm")
 	}
 	if b.scrID == 0 {
-		return nil, errors.New("this compositor does not offer wlr-screencopy (GNOME and KDE need the portal route, which is not there yet)")
+		return nil, errNoScreencopy
 	}
 	b.mu.Lock()
 	n := len(b.outputs)
@@ -685,61 +678,6 @@ func (b *wlBackend) ReleaseAll() {
 	}
 	b.buttons = 0
 	b.pmu.Unlock()
-}
-
-// ---- clipboard (wl-clipboard) ----
-
-func (b *wlBackend) startClipboard() {
-	if _, err := exec.LookPath("wl-paste"); err != nil {
-		wlLog("wl-clipboard is not installed: the clipboard is off")
-		return
-	}
-	go func() {
-		for {
-			cmd := exec.Command("wl-paste", "--watch", "echo", "x")
-			out, err := cmd.StdoutPipe()
-			if err == nil && cmd.Start() == nil {
-				sc := bufio.NewScanner(out)
-				for sc.Scan() {
-					b.cseq.Add(1)
-				}
-				cmd.Wait()
-			}
-			time.Sleep(2 * time.Second)
-		}
-	}()
-}
-
-func (b *wlBackend) Clipboard() (string, uint64) {
-	seq := b.cseq.Load()
-	b.cmu.Lock()
-	defer b.cmu.Unlock()
-	if b.haveClip && seq == b.cread {
-		return b.ctext, seq
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "wl-paste", "--no-newline", "--type", "text").Output()
-	if err != nil {
-		out = nil // nothing there, or not text
-	}
-	b.ctext, b.cread, b.haveClip = string(out), seq, true
-	return b.ctext, seq
-}
-
-func (b *wlBackend) SetClipboard(text string) {
-	if _, err := exec.LookPath("wl-copy"); err != nil {
-		return
-	}
-	args := []string{}
-	if text == "" {
-		args = append(args, "--clear")
-	}
-	cmd := exec.Command("wl-copy", args...)
-	cmd.Stdin = strings.NewReader(text)
-	if err := cmd.Run(); err != nil {
-		wlLog("wl-copy: %v", err)
-	}
 }
 
 func (b *wlBackend) Close() {}

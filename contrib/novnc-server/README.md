@@ -108,9 +108,15 @@ Every monitor is captured and placed side by side as the compositor lays them
 out, so the monitor switcher works and monitors that are plugged in or removed
 show up while connected.
 
-**Does not work:** GNOME (Mutter) and KDE (KWin) do not offer these protocols;
-they need the xdg-desktop-portal route (ScreenCast + RemoteDesktop with
-PipeWire), which is not written yet. Fractional or mixed scaling is only
+**KDE and GNOME (experimental, untested):** they do not offer these protocols,
+so there is a second backend, `-backend portal` (`auto` falls back to it). It
+asks the xdg-desktop-portal for screen sharing and remote input (the desktop
+shows an allow dialog the first time; the permission is remembered in
+`~/.config/novnc-server/portal-token`), reads the PipeWire stream with
+`gst-launch-1.0` (needs the GStreamer PipeWire plugin) and uses `wl-clipboard`
+for text. It has a small built-in D-Bus client (`dbus_linux.go`). **It has not
+yet run against KDE or GNOME**: only the D-Bus client is tested. On Plasma X11
+sessions use x11vnc instead. Fractional or mixed scaling is only
 approximated (outputs are placed by the largest scale). The server refuses at
 start-up with a clear message when a protocol is missing.
 
